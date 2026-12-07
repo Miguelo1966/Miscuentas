@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f766e">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -28,8 +29,9 @@
 <nav id="tabs">
   <button data-route="inicio"><span class="ic">🏠</span><span>Inicio</span></button>
   <button data-route="agenda"><span class="ic">📅</span><span>30 días</span></button>
-  <button data-route="movimientos"><span class="ic">💶</span><span>Movimientos</span></button>
+  <button data-route="movimientos"><span class="ic">💶</span><span>Movim.</span></button>
   <button data-route="fijos"><span class="ic">🔁</span><span>Fijos</span></button>
+  <button data-route="cuentas"><span class="ic">🏦</span><span>Cuentas</span></button>
   <button data-route="ajustes"><span class="ic">⚙️</span><span>Ajustes</span></button>
 </nav>
 

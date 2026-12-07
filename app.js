@@ -4,7 +4,7 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -19,6 +19,10 @@ const MESES = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto'
 const FREQS = [[1,'Mensual'],[2,'Bimestral'],[3,'Trimestral'],[4,'Cuatrimestral'],[6,'Semestral'],[12,'Anual']];
 const ENT_TYPES = {banco:'Bancos', proveedor:'Proveedores', persona:'Personas (préstamos)', otro:'Otros'};
 const ENT_TYPE_1 = {banco:'Banco', proveedor:'Proveedor', persona:'Persona', otro:'Otro'};
+const ACC_TYPES = {corriente:'Cuenta corriente', ahorro:'Ahorro / depósito', tarjeta:'Tarjeta de crédito', fondo:'Fondo de inversión',
+  pension:'Plan de pensiones', hipoteca:'Hipoteca', prestamo:'Préstamo'};
+const INVEST = ['fondo', 'pension'], DEBT = ['hipoteca', 'prestamo'];
+const KIND_LABEL = {gasto:'Gasto', ingreso:'Ingreso', traspaso:'Traspaso'};
 const freqLabel = f => (FREQS.find(a => a[0] === f) || [0, `Cada ${f} meses`])[1];
 
 function parseAmount(v){
@@ -112,7 +116,7 @@ function defaultState(){
   const ent = (name, type) => ({id:uid(), name, type, note:''});
   const cat = (name, kind) => ({id:uid(), name, kind});
   return {
-    schema:1,
+    schema:2,
     settings:{prorrateo:true, pinHash:null, pinSalt:null, lastBackup:null},
     entities:[ent('Kutxabank','banco'), ent('Santander','banco'), ent('CaixaBank','banco'), ent('Caja Laboral','banco'),
               ent('Iberdrola','proveedor'), ent('Naturgas','proveedor'), ent('Movistar','proveedor')],
@@ -121,13 +125,27 @@ function defaultState(){
           'Transporte','Salud','Ocio','Impuestos y tasas','Préstamos','Otros gastos'].map(n => cat(n, 'gasto')),
       ...['Nómina','Devolución de préstamos','Otros ingresos'].map(n => cat(n, 'ingreso'))
     ],
+    accounts:[],
     recurring:[],
     movements:[]
   };
 }
 function migrate(st){
   st.settings = Object.assign({prorrateo:true, pinHash:null, pinSalt:null, lastBackup:null}, st.settings || {});
-  ['entities','categories','recurring','movements'].forEach(k => { if (!Array.isArray(st[k])) st[k] = []; });
+  ['entities','categories','accounts','recurring','movements'].forEach(k => { if (!Array.isArray(st[k])) st[k] = []; });
+  if ((st.schema || 1) < 2){
+    // v1.0 guardaba el banco directamente: se crea una "Cuenta corriente" por cada banco usado
+    const map = {};
+    const used = new Set([...st.movements.map(m => m.accountId), ...st.recurring.map(r => r.accountId)].filter(Boolean));
+    for (const bid of used){
+      if (!st.entities.find(e => e.id === bid)) continue;
+      const a = {id:uid(), bankId:bid, name:'Cuenta corriente', type:'corriente', last4:'', openingBalance:0, openingDate:'', active:true};
+      st.accounts.push(a); map[bid] = a.id;
+    }
+    st.movements.forEach(m => { if (m.accountId) m.accountId = map[m.accountId] || ''; });
+    st.recurring.forEach(r => { if (r.accountId) r.accountId = map[r.accountId] || ''; });
+    st.schema = 2;
+  }
   st.recurring.forEach(r => { if (!Array.isArray(r.skipped)) r.skipped = []; });
   return st;
 }
@@ -135,6 +153,42 @@ async function save(){ await kvSet('state', S); }
 const entity = id => S.entities.find(e => e.id === id);
 const category = id => S.categories.find(c => c.id === id);
 const banks = () => S.entities.filter(e => e.type === 'banco').sort(byName);
+const account = id => S.accounts.find(a => a.id === id);
+function accName(a, withBank = true){
+  if (!a) return '';
+  const b = entity(a.bankId);
+  return (withBank && b ? b.name + ' · ' : '') + a.name + (a.last4 ? ' ••' + a.last4 : '');
+}
+const operable = a => !DEBT.includes(a.type);
+function accountOpts(sel, empty){
+  let h = empty !== undefined ? `<option value="">${esc(empty)}</option>` : '';
+  for (const b of banks()){
+    const list = S.accounts.filter(a => a.bankId === b.id && operable(a) && (a.active || a.id === sel)).sort(byName);
+    if (list.length) h += `<optgroup label="${esc(b.name)}">` + list.map(a => `<option value="${a.id}" ${a.id === sel ? 'selected' : ''}>${esc(accName(a, false))}</option>`).join('') + `</optgroup>`;
+  }
+  return h;
+}
+// Movimientos de la cuenta desde una fecha. Los de ese mismo día que ya existían cuando se fijó
+// el saldo (ids) se consideran incluidos en él; los que se registren después sí suman.
+const touches = (m, a) => m.accountId === a.id || m.toAccountId === a.id;
+const idsOn = (a, date) => S.movements.filter(m => m.date === date && touches(m, a)).map(m => m.id);
+function flowsFrom(a, date, ids){
+  let s = 0;
+  for (const m of S.movements){
+    if (date){ if (m.date < date) continue; if (m.date === date && ids && ids.includes(m.id)) continue; }
+    if (m.kind === 'traspaso'){ if (m.accountId === a.id) s -= m.amount; if (m.toAccountId === a.id) s += m.amount; }
+    else if (m.accountId === a.id) s += m.kind === 'ingreso' ? m.amount : -m.amount;
+  }
+  return Math.round(s * 100) / 100;
+}
+const accountFlows = a => flowsFrom(a, a.openingDate, a.openingIds);
+// Saldo que cuenta para el patrimonio (negativo = deuda)
+function accountBalance(a){
+  if (DEBT.includes(a.type)) return -(a.debt || 0);
+  if (INVEST.includes(a.type) && a.value != null && a.valueDate) return Math.round((a.value + flowsFrom(a, a.valueDate, a.valueIds)) * 100) / 100;
+  return Math.round(((a.openingBalance || 0) + accountFlows(a)) * 100) / 100;
+}
+const contributed = a => (a.openingBalance || 0) + accountFlows(a);
 const others = () => S.entities.filter(e => e.type !== 'banco').sort(byName);
 const cats = k => S.categories.filter(c => c.kind === k).sort(byName);
 function byName(a, b){ return a.name.localeCompare(b.name, 'es'); }
@@ -174,7 +228,7 @@ function personBalance(eid){
 }
 
 /* ---------- Navegación ---------- */
-const TITLES = {inicio:'Inicio', agenda:'Próximos 30 días', movimientos:'Movimientos', fijos:'Fijos', ajustes:'Ajustes'};
+const TITLES = {inicio:'Inicio', agenda:'Próximos 30 días', movimientos:'Movimientos', fijos:'Fijos', cuentas:'Cuentas', ajustes:'Ajustes'};
 let route = 'inicio';
 let curMonth = today().slice(0, 7);
 let movMonth = curMonth;
@@ -200,26 +254,32 @@ function backupBanner(){
   if (lb && d <= 14) return '';
   return `<div class="banner" data-act="backup">⚠️ ${lb ? `Han pasado ${d} días desde tu última copia de seguridad.` : 'Aún no has hecho ninguna copia de seguridad.'} Toca aquí para hacerla.</div>`;
 }
+const signOf = k => k === 'gasto' ? '−' : k === 'ingreso' ? '+' : '⇄ ';
+const clsOf = k => k === 'gasto' ? 'neg' : k === 'ingreso' ? 'pos' : '';
 function occRow(o){
   const r = o.r, ent = entity(r.entityId);
   const est = r.variable && !o.paid;
   const amt = o.paid ? o.paid.amount : r.amount;
+  const who = r.kind === 'traspaso' ? `${esc(account(r.accountId)?.name || '?')} → ${esc(account(r.toAccountId)?.name || '?')}` : (ent ? esc(ent.name) : '');
   return `<div class="item" data-act="editRec" data-id="${r.id}">
     <div class="item-main"><div class="item-title">${esc(r.name)}</div>
-      <div class="item-sub">${fmtDate(o.date)}${ent ? ' · ' + esc(ent.name) : ''}${est ? ' · estimado' : ''}</div></div>
-    <div class="item-end"><div class="${r.kind === 'gasto' ? 'neg' : 'pos'}">${est ? '≈ ' : ''}${r.kind === 'gasto' ? '−' : '+'}${money(amt)}</div>
+      <div class="item-sub">${fmtDate(o.date)}${who ? ' · ' + who : ''}${est ? ' · estimado' : ''}</div></div>
+    <div class="item-end"><div class="${clsOf(r.kind)}">${est ? '≈ ' : ''}${signOf(r.kind)}${money(amt)}</div>
       ${o.paid ? '<span class="badge ok">Registrado</span>' :
-        `<div class="mini-actions"><button class="mini" data-act="pay" data-id="${r.id}" data-date="${o.date}">${r.kind === 'gasto' ? 'Pagado' : 'Cobrado'}</button>
+        `<div class="mini-actions"><button class="mini" data-act="pay" data-id="${r.id}" data-date="${o.date}">${r.kind === 'gasto' ? 'Pagado' : r.kind === 'ingreso' ? 'Cobrado' : 'Hecho'}</button>
          <button class="mini ghost" data-act="skip" data-id="${r.id}" data-date="${o.date}">Omitir</button></div>`}
     </div></div>`;
 }
 function movRow(m){
-  const c = category(m.categoryId), e = entity(m.entityId), a = entity(m.accountId);
-  const title = m.concept || (c ? c.name : (m.kind === 'gasto' ? 'Gasto' : 'Ingreso'));
-  const sub = [fmtDate(m.date), c && m.concept ? c.name : '', e ? e.name : '', a ? a.name : '', m.recurringId ? '🔁' : ''].filter(Boolean).map(esc).join(' · ');
+  const c = category(m.categoryId), e = entity(m.entityId), a = account(m.accountId);
+  const title = m.concept || (m.kind === 'traspaso' ? 'Traspaso' : c ? c.name : KIND_LABEL[m.kind]);
+  const parts = m.kind === 'traspaso'
+    ? [fmtDate(m.date), `${accName(a) || '?'} → ${accName(account(m.toAccountId)) || '?'}`]
+    : [fmtDate(m.date), c && m.concept ? c.name : '', e ? e.name : '', accName(a)];
+  if (m.recurringId) parts.push('🔁');
   return `<div class="item" data-act="editMov" data-id="${m.id}">
-    <div class="item-main"><div class="item-title">${esc(title)}</div><div class="item-sub">${sub}</div></div>
-    <div class="item-end ${m.kind === 'gasto' ? 'neg' : 'pos'}">${m.kind === 'gasto' ? '−' : '+'}${money(m.amount)}</div></div>`;
+    <div class="item-main"><div class="item-title">${esc(title)}</div><div class="item-sub">${parts.filter(Boolean).map(esc).join(' · ')}</div></div>
+    <div class="item-end ${clsOf(m.kind)}">${signOf(m.kind)}${money(m.amount)}</div></div>`;
 }
 
 /* ---------- Vistas ---------- */
@@ -263,6 +323,7 @@ const VIEWS = {
     if (!S.recurring.length && !S.movements.length)
       h += `<div class="card help"><b>Primeros pasos</b><ol>
         <li>Revisa tus <b>bancos, proveedores y personas</b> en Ajustes → Entidades.</li>
+        <li>Crea las <b>cuentas</b> de cada banco con su saldo en la pestaña Cuentas.</li>
         <li>Da de alta tus <b>ingresos y gastos fijos</b> en la pestaña Fijos.</li>
         <li>Apunta los gastos puntuales con el botón <b>+</b>.</li>
         <li>Pon un <b>PIN</b> y haz tu primera <b>copia de seguridad</b> en Ajustes.</li></ol></div>`;
@@ -301,14 +362,15 @@ const VIEWS = {
     const t = today();
     const sec = kind => {
       const rs = S.recurring.filter(r => r.kind === kind).sort((a, b) => (b.active - a.active) || byName(a, b));
-      if (!rs.length) return `<p class="empty">Sin ${kind === 'gasto' ? 'gastos' : 'ingresos'} fijos. Pulsa + para añadir.</p>`;
+      if (!rs.length) return `<p class="empty">Sin ${kind === 'gasto' ? 'gastos' : kind === 'ingreso' ? 'ingresos' : 'traspasos'} fijos. Pulsa + para añadir.</p>`;
       return `<div class="list">` + rs.map(r => {
-        const nx = nextOccurrence(r), ent = entity(r.entityId);
+        const nx = nextOccurrence(r);
+        const ent = r.kind === 'traspaso' ? {name:`${account(r.accountId)?.name || '?'} → ${account(r.toAccountId)?.name || '?'}`} : entity(r.entityId);
         return `<div class="item ${r.active ? '' : 'off'}" data-act="editRec" data-id="${r.id}">
           <div class="item-main"><div class="item-title">${esc(r.name)}</div>
           <div class="item-sub">${freqLabel(r.freq)}${ent ? ' · ' + esc(ent.name) : ''}${!r.active ? ' · inactivo' : nx ? ' · próximo ' + fmtDate(nx) : ' · finalizado'}</div></div>
-          <div class="item-end"><div class="${kind === 'gasto' ? 'neg' : 'pos'}">${r.variable ? '≈ ' : ''}${money(r.amount)}</div>
-          ${S.settings.prorrateo && r.freq > 1 ? `<div class="small">${money(r.amount / r.freq)}/mes</div>` : ''}</div></div>`;
+          <div class="item-end"><div class="${clsOf(kind)}">${r.variable ? '≈ ' : ''}${money(r.amount)}</div>
+          ${S.settings.prorrateo && r.freq > 1 && kind !== 'traspaso' ? `<div class="small">${money(r.amount / r.freq)}/mes</div>` : ''}</div></div>`;
       }).join('') + `</div>`;
     };
     const yearG = S.recurring.filter(r => r.active && r.kind === 'gasto').reduce((a, r) => a + r.amount * 12 / r.freq, 0);
@@ -316,7 +378,27 @@ const VIEWS = {
     if (S.settings.prorrateo) h += `<div class="row sub"><span>Prorrateado al mes</span><span>${money(proratedMonthly('gasto'))}</span></div>
       <div class="row sub"><span>Ingresos fijos prorrateados al mes</span><span>${money(proratedMonthly('ingreso'))}</span></div>`;
     h += `</div>`;
-    return h + `<h3 class="sec">Gastos fijos</h3>${sec('gasto')}<h3 class="sec">Ingresos fijos</h3>${sec('ingreso')}`;
+    h += `<h3 class="sec">Gastos fijos</h3>${sec('gasto')}<h3 class="sec">Ingresos fijos</h3>${sec('ingreso')}`;
+    if (S.recurring.some(r => r.kind === 'traspaso')) h += `<h3 class="sec">Traspasos periódicos (ahorro, aportaciones)</h3>${sec('traspaso')}`;
+    return h;
+  },
+
+  cuentas(){
+    const acts = S.accounts.filter(a => a.active);
+    let pos = 0, neg = 0;
+    acts.forEach(a => { const b = accountBalance(a); if (b >= 0) pos += b; else neg += b; });
+    let h = `<div class="card"><div class="row"><span>Activos</span><span class="pos">${money(pos)}</span></div>
+      <div class="row"><span>Deudas</span><span class="neg">${money(neg)}</span></div>
+      <div class="row"><span>Patrimonio neto</span><b>${money(pos + neg)}</b></div></div>`;
+    if (!banks().length) return h + `<p class="empty">Primero da de alta tus bancos en Ajustes → Entidades.</p>`;
+    if (!S.accounts.length) h += `<p class="empty">Aún no hay cuentas. Pulsa + para añadir la primera.</p>`;
+    for (const b of banks()){
+      const list = S.accounts.filter(a => a.bankId === b.id).sort((x, y) => (y.active - x.active) || byName(x, y));
+      if (!list.length) continue;
+      const tot = list.filter(a => a.active).reduce((s, a) => s + accountBalance(a), 0);
+      h += `<div class="sec row" style="text-transform:none"><span>${esc(b.name)}</span><span>${money(tot)}</span></div><div class="list">` + list.map(accRow).join('') + `</div>`;
+    }
+    return h;
   },
 
   ajustes(){
@@ -343,10 +425,24 @@ const VIEWS = {
   }
 };
 
+function accRow(a){
+  const bal = accountBalance(a);
+  let sub = ACC_TYPES[a.type] + (a.last4 ? ' · ••' + esc(a.last4) : '');
+  if (INVEST.includes(a.type)){
+    const c = contributed(a);
+    if (a.valueDate){ const r = bal - c; sub += ` · aportado ${money(c)} · <span class="${r >= 0 ? 'pos' : 'neg'}">${r >= 0 ? '+' : ''}${money(r)}${c > 0 ? ` (${(r / c * 100).toFixed(1).replace('.', ',')} %)` : ''}</span>`; }
+    else sub += ' · actualiza el valor';
+  } else if (DEBT.includes(a.type)) sub += a.debtDate ? ' · a ' + fmtDate(a.debtDate) : ' · indica el capital pendiente';
+  else if (!a.openingDate) sub += ' · <span class="neg">ajusta el saldo</span>';
+  if (!a.active) sub += ' · inactiva';
+  return `<div class="item ${a.active ? '' : 'off'}" data-act="accDetail" data-id="${a.id}"><div class="item-main"><div class="item-title">${esc(a.name)}</div>
+    <div class="item-sub">${sub}</div></div><div class="item-end ${bal < 0 ? 'neg' : ''}"><b>${money(bal)}</b></div></div>`;
+}
+
 function movListHtml(){
   const q = movSearch.trim().toLowerCase();
   let ms = monthMovs(movMonth);
-  if (q) ms = ms.filter(m => [m.concept, m.note, category(m.categoryId)?.name, entity(m.entityId)?.name, entity(m.accountId)?.name, String(m.amount).replace('.', ',')]
+  if (q) ms = ms.filter(m => [m.concept, m.note, category(m.categoryId)?.name, entity(m.entityId)?.name, accName(account(m.accountId)), accName(account(m.toAccountId)), String(m.amount).replace('.', ',')]
     .some(x => (x || '').toLowerCase().includes(q)));
   ms.sort((a, b) => b.date.localeCompare(a.date));
   return ms.length ? `<div class="list">${ms.map(movRow).join('')}</div>` : `<p class="empty">No hay movimientos${q ? ' que coincidan' : ' este mes'}.</p>`;
@@ -359,7 +455,14 @@ let toastTimer;
 function toast(msg){ const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), 2200); }
 const opts = (list, sel, empty) => (empty !== undefined ? `<option value="">${esc(empty)}</option>` : '') +
   list.map(x => `<option value="${x.id}" ${x.id === sel ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
-const segHtml = (id, kind) => `<div class="seg" id="${id}">${['gasto', 'ingreso'].map(k => `<button type="button" data-k="${k}" class="${kind === k ? 'on' : ''}">${k === 'gasto' ? 'Gasto' : 'Ingreso'}</button>`).join('')}</div>`;
+const segHtml = (id, kind, kinds = ['gasto', 'ingreso']) => `<div class="seg" id="${id}">${kinds.map(k => `<button type="button" data-k="${k}" class="${kind === k ? 'on' : ''}">${KIND_LABEL[k]}</button>`).join('')}</div>`;
+const K3 = ['gasto', 'ingreso', 'traspaso'];
+function toggleKindFields(kind, catSel){
+  document.querySelectorAll('.only-gi').forEach(x => x.classList.toggle('hidden', kind === 'traspaso'));
+  document.querySelectorAll('.only-tr').forEach(x => x.classList.toggle('hidden', kind !== 'traspaso'));
+  const lab = document.querySelector('.acc-label'); if (lab) lab.firstChild.textContent = kind === 'traspaso' ? 'Desde la cuenta' : 'Cuenta';
+  if (catSel && kind !== 'traspaso') $(catSel).innerHTML = opts(cats(kind), '', '— Sin categoría —');
+}
 function bindSeg(id, onChange){
   $('#' + id).onclick = e => { const b = e.target.closest('button'); if (!b) return; [...$('#' + id).children].forEach(x => x.classList.toggle('on', x === b)); onChange(b.dataset.k); };
 }
@@ -368,27 +471,31 @@ async function commit(msg){ await save(); closeSheet(); render(); if (msg) toast
 /* ---------- Formularios ---------- */
 function movForm(m){
   const isNew = !m;
-  m = m || {kind:'gasto', amount:'', date:today(), concept:'', categoryId:'', entityId:'', accountId:'', note:''};
+  m = m || {kind:'gasto', amount:'', date:today(), concept:'', categoryId:'', entityId:'', accountId:'', toAccountId:'', note:''};
   let kind = m.kind;
   openSheet(`<h2>${isNew ? 'Nuevo movimiento' : 'Editar movimiento'}</h2>
-    ${segHtml('fKind', kind)}
+    ${segHtml('fKind', kind, K3)}
     <label>Importe (€)<input id="fAmount" inputmode="decimal" value="${m.amount !== '' ? numES(m.amount) : ''}" placeholder="0,00"></label>
     <label>Fecha<input id="fDate" type="date" value="${m.date}"></label>
     <label>Concepto<input id="fConcept" value="${esc(m.concept)}" placeholder="p. ej. Compra Mercadona"></label>
-    <label>Categoría<select id="fCat">${opts(cats(kind), m.categoryId, '— Sin categoría —')}</select></label>
-    <label>Proveedor / persona<select id="fEnt">${opts(others(), m.entityId, '— Ninguno —')}</select></label>
-    <label>Cuenta / banco<select id="fAcc">${opts(banks(), m.accountId, '— Ninguna —')}</select></label>
+    <label class="only-gi">Categoría<select id="fCat">${opts(cats(kind === 'traspaso' ? 'gasto' : kind), m.categoryId, '— Sin categoría —')}</select></label>
+    <label class="only-gi">Proveedor / persona<select id="fEnt">${opts(others(), m.entityId, '— Ninguno —')}</select></label>
+    <label class="acc-label">Cuenta<select id="fAcc">${accountOpts(m.accountId, '— Ninguna —')}</select></label>
+    <label class="only-tr">Hacia la cuenta<select id="fTo">${accountOpts(m.toAccountId, '— Elige —')}</select></label>
     <label>Nota<input id="fNote" value="${esc(m.note)}"></label>
     ${m.recurringId ? `<p class="help">Registro de un fijo (vencimiento ${fmtDate(m.dueDate)}). Si lo eliminas, volverá a aparecer como pendiente.</p>` : ''}
     <div class="actions">${!isNew ? '<button class="btn danger" id="fDel">Eliminar</button>' : ''}<button class="btn" id="fCancel">Cancelar</button><button class="btn primary" id="fSave">Guardar</button></div>`);
-  bindSeg('fKind', k => { kind = k; $('#fCat').innerHTML = opts(cats(kind), '', '— Sin categoría —'); });
+  toggleKindFields(kind);
+  bindSeg('fKind', k => { kind = k; toggleKindFields(kind, '#fCat'); });
   $('#fCancel').onclick = closeSheet;
   $('#fSave').onclick = async () => {
     const amount = parseAmount($('#fAmount').value);
     if (!amount || amount <= 0) return toast('Introduce un importe válido');
     const date = $('#fDate').value; if (!date) return toast('Introduce la fecha');
-    Object.assign(m, {kind, amount, date, concept:$('#fConcept').value.trim(), categoryId:$('#fCat').value,
-      entityId:$('#fEnt').value, accountId:$('#fAcc').value, note:$('#fNote').value.trim()});
+    const acc = $('#fAcc').value, to = $('#fTo').value;
+    if (kind === 'traspaso' && (!acc || !to || acc === to)) return toast('Elige dos cuentas distintas');
+    Object.assign(m, {kind, amount, date, concept:$('#fConcept').value.trim(), note:$('#fNote').value.trim(), accountId:acc,
+      categoryId:kind === 'traspaso' ? '' : $('#fCat').value, entityId:kind === 'traspaso' ? '' : $('#fEnt').value, toAccountId:kind === 'traspaso' ? to : ''});
     if (isNew){ m.id = uid(); S.movements.push(m); }
     await commit('Guardado');
   };
@@ -400,25 +507,27 @@ function movForm(m){
 
 function recForm(r){
   const isNew = !r;
-  r = r || {kind:'gasto', name:'', amount:'', variable:false, freq:1, start:today(), end:'', categoryId:'', entityId:'', accountId:'', active:true, skipped:[]};
+  r = r || {kind:'gasto', name:'', amount:'', variable:false, freq:1, start:today(), end:'', categoryId:'', entityId:'', accountId:'', toAccountId:'', active:true, skipped:[]};
   let kind = r.kind;
   const std = FREQS.some(f => f[0] === r.freq);
   openSheet(`<h2>${isNew ? 'Nuevo fijo' : 'Editar fijo'}</h2>
-    ${segHtml('rKind', kind)}
-    <label>Nombre<input id="rName" value="${esc(r.name)}" placeholder="p. ej. Luz, Seguro coche, Nómina"></label>
-    <label>Importe ${'estimado'} (€)<input id="rAmount" inputmode="decimal" value="${r.amount !== '' ? numES(r.amount) : ''}" placeholder="0,00"></label>
+    ${segHtml('rKind', kind, K3)}
+    <label>Nombre<input id="rName" value="${esc(r.name)}" placeholder="p. ej. Luz, Seguro coche, Nómina, Aportación plan"></label>
+    <label>Importe estimado (€)<input id="rAmount" inputmode="decimal" value="${r.amount !== '' ? numES(r.amount) : ''}" placeholder="0,00"></label>
     <label class="check"><input type="checkbox" id="rVar" ${r.variable ? 'checked' : ''}> El importe varía (se confirma al pagar)</label>
     <label>Periodicidad<select id="rFreq">${FREQS.map(f => `<option value="${f[0]}" ${std && f[0] === r.freq ? 'selected' : ''}>${f[1]}</option>`).join('')}
       <option value="0" ${!std ? 'selected' : ''}>Cada N meses…</option></select></label>
     <label id="rNWrap" class="${std ? 'hidden' : ''}">Número de meses<input id="rN" inputmode="numeric" value="${!std ? r.freq : ''}" placeholder="p. ej. 18"></label>
     <label>Fecha del próximo (o primer) cargo<input id="rStart" type="date" value="${r.start}"></label>
     <label>Fecha de fin (opcional)<input id="rEnd" type="date" value="${r.end || ''}"></label>
-    <label>Categoría<select id="rCat">${opts(cats(kind), r.categoryId, '— Sin categoría —')}</select></label>
-    <label>Proveedor / persona<select id="rEnt">${opts(others(), r.entityId, '— Ninguno —')}</select></label>
-    <label>Cuenta de cargo / abono<select id="rAcc">${opts(banks(), r.accountId, '— Ninguna —')}</select></label>
+    <label class="only-gi">Categoría<select id="rCat">${opts(cats(kind === 'traspaso' ? 'gasto' : kind), r.categoryId, '— Sin categoría —')}</select></label>
+    <label class="only-gi">Proveedor / persona<select id="rEnt">${opts(others(), r.entityId, '— Ninguno —')}</select></label>
+    <label class="acc-label">Cuenta<select id="rAcc">${accountOpts(r.accountId, '— Ninguna —')}</select></label>
+    <label class="only-tr">Hacia la cuenta<select id="rTo">${accountOpts(r.toAccountId, '— Elige —')}</select></label>
     <label class="check"><input type="checkbox" id="rActive" ${r.active ? 'checked' : ''}> Activo</label>
     <div class="actions">${!isNew ? '<button class="btn danger" id="rDel">Eliminar</button>' : ''}<button class="btn" id="rCancel">Cancelar</button><button class="btn primary" id="rSave">Guardar</button></div>`);
-  bindSeg('rKind', k => { kind = k; $('#rCat').innerHTML = opts(cats(kind), '', '— Sin categoría —'); });
+  toggleKindFields(kind);
+  bindSeg('rKind', k => { kind = k; toggleKindFields(kind, '#rCat'); });
   $('#rFreq').onchange = () => $('#rNWrap').classList.toggle('hidden', $('#rFreq').value !== '0');
   $('#rCancel').onclick = closeSheet;
   $('#rSave').onclick = async () => {
@@ -428,13 +537,15 @@ function recForm(r){
     if (freq === 0){ freq = parseInt($('#rN').value, 10); if (!freq || freq < 1 || freq > 120) return toast('Número de meses no válido'); }
     const start = $('#rStart').value; if (!start) return toast('Indica la fecha del cargo');
     const end = $('#rEnd').value; if (end && end < start) return toast('La fecha de fin es anterior al inicio');
-    Object.assign(r, {kind, name, amount, variable:$('#rVar').checked, freq, start, end, categoryId:$('#rCat').value,
-      entityId:$('#rEnt').value, accountId:$('#rAcc').value, active:$('#rActive').checked});
+    const acc = $('#rAcc').value, to = $('#rTo').value;
+    if (kind === 'traspaso' && (!acc || !to || acc === to)) return toast('Elige dos cuentas distintas');
+    Object.assign(r, {kind, name, amount, variable:$('#rVar').checked, freq, start, end, accountId:acc, active:$('#rActive').checked,
+      categoryId:kind === 'traspaso' ? '' : $('#rCat').value, entityId:kind === 'traspaso' ? '' : $('#rEnt').value, toAccountId:kind === 'traspaso' ? to : ''});
     if (isNew){ r.id = uid(); S.recurring.push(r); }
     await commit('Guardado');
   };
   if (!isNew) $('#rDel').onclick = async () => {
-    if (!confirm('¿Eliminar este fijo? Los pagos ya registrados se conservan como movimientos normales.')) return;
+    if (!confirm('¿Eliminar este fijo? Los registros ya hechos se conservan como movimientos normales.')) return;
     S.recurring = S.recurring.filter(x => x.id !== r.id);
     S.movements.forEach(m => { if (m.recurringId === r.id){ delete m.recurringId; delete m.dueDate; } });
     await commit('Eliminado');
@@ -443,20 +554,127 @@ function recForm(r){
 
 function payForm(rid, due){
   const r = S.recurring.find(x => x.id === rid); if (!r) return;
-  const t = today();
-  openSheet(`<h2>${r.kind === 'gasto' ? 'Registrar pago' : 'Registrar cobro'}</h2>
+  const t = today(), tr = r.kind === 'traspaso';
+  openSheet(`<h2>${r.kind === 'gasto' ? 'Registrar pago' : r.kind === 'ingreso' ? 'Registrar cobro' : 'Registrar traspaso'}</h2>
     <p class="muted">${esc(r.name)} · vencimiento ${fmtDate(due)}</p>
     <label>Importe ${r.variable ? 'real' : ''} (€)<input id="pAmount" inputmode="decimal" value="${numES(r.amount)}"></label>
     <label>Fecha<input id="pDate" type="date" value="${due > t ? t : due}"></label>
-    <label>Cuenta<select id="pAcc">${opts(banks(), r.accountId, '— Ninguna —')}</select></label>
+    <label>${tr ? 'Desde la cuenta' : 'Cuenta'}<select id="pAcc">${accountOpts(r.accountId, '— Ninguna —')}</select></label>
+    ${tr ? `<label>Hacia la cuenta<select id="pTo">${accountOpts(r.toAccountId, '— Elige —')}</select></label>` : ''}
     <div class="actions"><button class="btn" id="pCancel">Cancelar</button><button class="btn primary" id="pSave">Guardar</button></div>`);
-  if (r.variable) setTimeout(() => { const i = $('#pAmount'); i.focus(); i.select(); }, 150);
+  if (r.variable) setTimeout(() => { const i = $('#pAmount'); if (i){ i.focus(); i.select(); } }, 150);
   $('#pCancel').onclick = closeSheet;
   $('#pSave').onclick = async () => {
     const amount = parseAmount($('#pAmount').value); if (!amount || amount <= 0) return toast('Importe no válido');
-    S.movements.push({id:uid(), kind:r.kind, amount, date:$('#pDate').value || due, concept:r.name, categoryId:r.categoryId,
-      entityId:r.entityId, accountId:$('#pAcc').value, note:'', recurringId:r.id, dueDate:due});
+    const acc = $('#pAcc').value, to = tr ? $('#pTo').value : '';
+    if (tr && (!acc || !to || acc === to)) return toast('Elige dos cuentas distintas');
+    S.movements.push({id:uid(), kind:r.kind, amount, date:$('#pDate').value || due, concept:r.name, categoryId:r.categoryId || '',
+      entityId:r.entityId || '', accountId:acc, toAccountId:to, note:'', recurringId:r.id, dueDate:due});
     await commit('Registrado');
+  };
+}
+
+/* ---------- Cuentas ---------- */
+function accForm(a, presetBank){
+  const isNew = !a;
+  if (!banks().length) return toast('Primero añade un banco en Ajustes → Entidades');
+  a = a || {bankId:presetBank || banks()[0].id, name:'', type:'corriente', last4:'', openingBalance:0, openingDate:today(), active:true};
+  const field = t => INVEST.includes(t) ? 'inv' : DEBT.includes(t) ? 'debt' : 'cash';
+  openSheet(`<h2>${isNew ? 'Nueva cuenta' : 'Editar cuenta'}</h2>
+    <label>Banco<select id="aBank">${opts(banks(), a.bankId)}</select></label>
+    <label>Tipo<select id="aType">${Object.keys(ACC_TYPES).map(k => `<option value="${k}" ${a.type === k ? 'selected' : ''}>${ACC_TYPES[k]}</option>`).join('')}</select></label>
+    <label>Nombre<input id="aName" value="${esc(a.name)}" placeholder="p. ej. Nómina, Ahorro, Hipoteca casa"></label>
+    <label>Últimos 4 dígitos (opcional)<input id="aLast4" inputmode="numeric" maxlength="4" value="${esc(a.last4)}" placeholder="1234"></label>
+    <div class="f-cash f-inv"><label><span class="lbl-cash">Saldo</span><span class="lbl-inv">Total aportado</span> a fecha (€)<input id="aOpen" inputmode="decimal" value="${numES(a.openingBalance || 0)}"></label>
+      <label>Fecha de ese saldo<input id="aOpenDate" type="date" value="${a.openingDate || ''}"></label>
+      <p class="help">Pon el saldo que te muestra ahora el banco. Los movimientos que registres a partir de ahora lo irán actualizando. En una tarjeta de crédito, lo dispuesto va en negativo.</p></div>
+    <div class="f-inv"><label>Valor actual de mercado (€, opcional)<input id="aValue" inputmode="decimal" value="${a.value != null ? numES(a.value) : ''}"></label>
+      <label>Fecha del valor<input id="aValueDate" type="date" value="${a.valueDate || ''}"></label></div>
+    <div class="f-debt"><label>Capital pendiente (€)<input id="aDebt" inputmode="decimal" value="${a.debt != null ? numES(a.debt) : ''}"></label>
+      <label>Fecha (p. ej. del recibo anual)<input id="aDebtDate" type="date" value="${a.debtDate || today()}"></label>
+      <p class="help">La cuota mensual se da de alta como gasto fijo, cargado en tu cuenta corriente.</p></div>
+    <label class="check"><input type="checkbox" id="aActive" ${a.active ? 'checked' : ''}> Activa</label>
+    <div class="actions">${!isNew ? '<button class="btn danger" id="aDel">Eliminar</button>' : ''}<button class="btn" id="aCancel">Cancelar</button><button class="btn primary" id="aSave">Guardar</button></div>`);
+  const upd = () => { const f = field($('#aType').value);
+    document.querySelectorAll('.f-cash,.f-inv,.f-debt').forEach(x => x.classList.toggle('hidden', !x.classList.contains('f-' + f)));
+    $('.lbl-cash').classList.toggle('hidden', f !== 'cash'); $('.lbl-inv').classList.toggle('hidden', f !== 'inv'); };
+  upd(); $('#aType').onchange = upd;
+  $('#aCancel').onclick = () => isNew ? closeSheet() : accDetail(a.id);
+  $('#aSave').onclick = async () => {
+    const name = $('#aName').value.trim(); if (!name) return toast('Pon un nombre');
+    const last4 = $('#aLast4').value.trim(); if (last4 && !/^\d{4}$/.test(last4)) return toast('Los últimos dígitos deben ser 4 cifras');
+    const type = $('#aType').value, f = field(type);
+    const upd = {bankId:$('#aBank').value, type, name, last4, active:$('#aActive').checked};
+    if (f !== 'debt'){
+      const ob = parseAmount($('#aOpen').value); if (ob === null) return toast('Saldo no válido');
+      upd.openingBalance = ob; upd.openingDate = $('#aOpenDate').value;
+      if (isNew || ob !== a.openingBalance || upd.openingDate !== a.openingDate) upd.openingIds = isNew ? [] : idsOn(a, upd.openingDate);
+    }
+    if (f === 'inv'){
+      const v = parseAmount($('#aValue').value);
+      upd.value = v; upd.valueDate = v === null ? '' : ($('#aValueDate').value || today());
+      if (v !== null && (v !== a.value || upd.valueDate !== a.valueDate)) upd.valueIds = isNew ? [] : idsOn(a, upd.valueDate);
+    }
+    if (f === 'debt'){
+      const d = parseAmount($('#aDebt').value); if (d === null || d < 0) return toast('Capital pendiente no válido');
+      upd.debt = d; upd.debtDate = $('#aDebtDate').value || today();
+    }
+    Object.assign(a, upd);
+    if (isNew){ a.id = uid(); S.accounts.push(a); }
+    await commit('Guardado');
+  };
+  if (!isNew) $('#aDel').onclick = async () => {
+    const used = S.movements.some(m => m.accountId === a.id || m.toAccountId === a.id) || S.recurring.some(r => r.accountId === a.id || r.toAccountId === a.id);
+    if (!confirm(used ? 'Esta cuenta tiene movimientos o fijos. Si la eliminas quedarán sin cuenta (mejor márcala como inactiva). ¿Eliminar igualmente?' : '¿Eliminar esta cuenta?')) return;
+    S.accounts = S.accounts.filter(x => x.id !== a.id);
+    S.movements.forEach(m => { if (m.accountId === a.id) m.accountId = ''; if (m.toAccountId === a.id) m.toAccountId = ''; });
+    S.recurring.forEach(r => { if (r.accountId === a.id) r.accountId = ''; if (r.toAccountId === a.id) r.toAccountId = ''; });
+    await commit('Eliminada');
+  };
+}
+function accDetail(id){
+  const a = account(id); if (!a) return;
+  const bal = accountBalance(a);
+  const isInv = INVEST.includes(a.type), isDebt = DEBT.includes(a.type);
+  const movs = S.movements.filter(m => m.accountId === id || m.toAccountId === id).sort((x, y) => y.date.localeCompare(x.date)).slice(0, 30);
+  let h = `<h2>${esc(accName(a))}</h2><p class="muted" style="margin-top:-6px">${ACC_TYPES[a.type]}</p>
+    <div class="card"><div class="row"><span>${isDebt ? 'Capital pendiente' : isInv ? 'Valor' : 'Saldo'}</span><b class="${bal < 0 ? 'neg' : ''}">${money(isDebt ? -bal : bal)}</b></div>`;
+  if (isInv){ const c = contributed(a); h += `<div class="row sub"><span>Total aportado</span><span>${money(c)}</span></div>`;
+    if (a.valueDate) h += `<div class="row sub"><span>Rentabilidad</span><span class="${bal - c >= 0 ? 'pos' : 'neg'}">${money(bal - c)}</span></div><div class="row sub"><span>Valor actualizado</span><span>${fmtDate(a.valueDate)}</span></div>`; }
+  if (isDebt && a.debtDate) h += `<div class="row sub"><span>Actualizado</span><span>${fmtDate(a.debtDate)}</span></div>`;
+  if (!isInv && !isDebt) h += `<div class="row sub"><span>Saldo de partida</span><span>${money(a.openingBalance)}${a.openingDate ? ' a ' + fmtDate(a.openingDate) : ''}</span></div>`;
+  h += `</div><button class="btn primary block" data-act="accAdjust" data-id="${a.id}">${isInv ? 'Actualizar valor' : isDebt ? 'Actualizar capital pendiente' : 'Ajustar saldo con el del banco'}</button>`;
+  if (!isDebt) h += `<h3 class="sec">Últimos movimientos</h3>` + (movs.length ? `<div class="list">${movs.map(m => {
+      const out = m.kind === 'gasto' || (m.kind === 'traspaso' && m.accountId === id);
+      const other = m.kind === 'traspaso' ? (out ? '→ ' : '← ') + accName(account(out ? m.toAccountId : m.accountId)) : '';
+      return `<div class="item" data-act="editMov" data-id="${m.id}"><div class="item-main"><div class="item-title">${esc(m.concept || KIND_LABEL[m.kind])}</div>
+        <div class="item-sub">${fmtDate(m.date)}${other ? ' · ' + esc(other) : ''}</div></div><div class="item-end ${out ? 'neg' : 'pos'}">${out ? '−' : '+'}${money(m.amount)}</div></div>`; }).join('')}</div>` : `<p class="empty">Sin movimientos.</p>`);
+  h += `<div class="actions"><button class="btn" data-act="closeSheet">Cerrar</button><button class="btn" data-act="accEdit" data-id="${a.id}">Editar cuenta</button></div>`;
+  openSheet(h);
+}
+function accAdjust(id){
+  const a = account(id); if (!a) return;
+  const isInv = INVEST.includes(a.type), isDebt = DEBT.includes(a.type);
+  const cur = isDebt ? (a.debt || 0) : accountBalance(a);
+  openSheet(`<h2>${isInv ? 'Actualizar valor' : isDebt ? 'Capital pendiente' : 'Ajustar saldo'}</h2>
+    <p class="help">${isInv ? 'Introduce el valor de mercado que aparece en tu último extracto.' : isDebt ? 'Introduce el capital pendiente que indica el banco.' : 'Introduce el saldo que te muestra el banco. Los movimientos de esa fecha que ya tienes registrados se consideran incluidos; los que añadas después se sumarán.'}</p>
+    <label>Importe (€)<input id="adjVal" inputmode="decimal" value="${numES(cur)}"></label>
+    <label>Fecha<input id="adjDate" type="date" value="${today()}"></label>
+    <div class="actions"><button class="btn" data-act="accDetail" data-id="${a.id}">Volver</button><button class="btn primary" id="adjSave">Guardar</button></div>`);
+  setTimeout(() => { const i = $('#adjVal'); if (i){ i.focus(); i.select(); } }, 150);
+  $('#adjSave').onclick = async () => {
+    const v = parseAmount($('#adjVal').value); if (v === null) return toast('Importe no válido');
+    const d = $('#adjDate').value || today();
+    if (isInv){ a.value = v; a.valueDate = d; a.valueIds = idsOn(a, d); }
+    else if (isDebt){ a.debt = Math.abs(v); a.debtDate = d; }
+    else {
+      // saldo que la app calculaba para el final de ese día
+      const before = (a.openingBalance || 0) + accountFlows(a) - flowsFrom(a, d, idsOn(a, d));
+      const diff = Math.round((v - before) * 100) / 100;
+      a.openingBalance = v; a.openingDate = d; a.openingIds = idsOn(a, d);
+      if (Math.abs(diff) >= 0.01) toast(`Diferencia corregida: ${money(diff)}`);
+    }
+    await save(); render(); accDetail(a.id);
   };
 }
 
@@ -468,12 +686,13 @@ function entitiesSheet(){
     h += `<h3 class="sec">${ENT_TYPES[type]}</h3>`;
     h += list.length ? `<div class="list">` + list.map(e => {
       let end = '<span class="chev">›</span>';
+      if (type === 'banco'){ const n = S.accounts.filter(a => a.bankId === e.id).length; end = `<span class="muted">${n} cuenta${n === 1 ? '' : 's'} ›</span>`; }
       if (type === 'persona'){ const b = personBalance(e.id);
         end = b > 0.004 ? `<span class="pos">Te debe ${money(b)}</span>` : b < -0.004 ? `<span class="neg">Le debes ${money(-b)}</span>` : '<span class="muted">Saldado</span>'; }
       return `<div class="item" data-act="editEnt" data-id="${e.id}"><div class="item-main"><div class="item-title">${esc(e.name)}</div>${e.note ? `<div class="item-sub">${esc(e.note)}</div>` : ''}</div>${end}</div>`;
     }).join('') + `</div>` : `<p class="empty" style="padding:6px">Ninguna</p>`;
   }
-  h += `<p class="help">Préstamos a personas: registra el dinero que prestas como <b>gasto</b> y lo que te devuelven como <b>ingreso</b>, eligiendo a la persona. La app calcula el saldo pendiente.</p>`;
+  h += `<p class="help">Las <b>cuentas</b> de cada banco (corriente, ahorro, fondos, pensiones, hipoteca…) se gestionan en la pestaña <b>Cuentas</b>.</p><p class="help">Préstamos a personas: registra el dinero que prestas como <b>gasto</b> y lo que te devuelven como <b>ingreso</b>, eligiendo a la persona. La app calcula el saldo pendiente.</p>`;
   h += `<div class="actions"><button class="btn" data-act="closeSheet">Cerrar</button><button class="btn primary" data-act="newEnt">Añadir entidad</button></div>`;
   openSheet(h);
 }
@@ -492,7 +711,8 @@ function entForm(e){
     await save(); render(); entitiesSheet(); toast('Guardado');
   };
   if (!isNew) $('#eDel').onclick = async () => {
-    const used = S.movements.some(m => m.entityId === e.id || m.accountId === e.id) || S.recurring.some(r => r.entityId === e.id || r.accountId === e.id);
+    if (S.accounts.some(a => a.bankId === e.id)) return toast('Este banco tiene cuentas: elimínalas o muévelas antes');
+    const used = S.movements.some(m => m.entityId === e.id) || S.recurring.some(r => r.entityId === e.id);
     if (!confirm(used ? 'Esta entidad está en uso. Si la eliminas, esos registros quedarán sin entidad. ¿Continuar?' : '¿Eliminar esta entidad?')) return;
     S.entities = S.entities.filter(x => x.id !== e.id);
     await save(); render(); entitiesSheet();
@@ -637,11 +857,11 @@ function restoreSheet(){
 /* ---------- Exportaciones ---------- */
 function csvFor(movs){
   const q = v => { const s = String(v ?? ''); return /[;"\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-  const head = ['Fecha','Tipo','Importe','Concepto','Categoría','Proveedor/Persona','Cuenta','Nota','Fijo'];
+  const head = ['Fecha','Tipo','Importe','Concepto','Categoría','Proveedor/Persona','Cuenta','Cuenta destino','Nota','Fijo'];
   const rows = [...movs].sort((a, b) => a.date.localeCompare(b.date)).map(m => [
-    m.date.split('-').reverse().join('/'), m.kind === 'gasto' ? 'Gasto' : 'Ingreso',
+    m.date.split('-').reverse().join('/'), KIND_LABEL[m.kind],
     (m.kind === 'gasto' ? '-' : '') + m.amount.toFixed(2).replace('.', ','), m.concept, category(m.categoryId)?.name,
-    entity(m.entityId)?.name, entity(m.accountId)?.name, m.note, m.recurringId ? 'Sí' : '']);
+    entity(m.entityId)?.name, accName(account(m.accountId)), accName(account(m.toAccountId)), m.note, m.recurringId ? 'Sí' : '']);
   return '﻿' + [head, ...rows].map(r => r.map(q).join(';')).join('\r\n');
 }
 function yearsWithData(){ return [...new Set(S.movements.map(m => m.date.slice(0, 4)))].sort(); }
@@ -724,6 +944,7 @@ const ACTIONS = {
   monthToday:d => { if (d.target === 'inicio') curMonth = today().slice(0, 7); else movMonth = today().slice(0, 7); render(); },
   entities:entitiesSheet, newEnt:() => entForm(), editEnt:d => entForm(S.entities.find(e => e.id === d.id)),
   categories:categoriesSheet, newCat:() => catForm(), editCat:d => catForm(S.categories.find(c => c.id === d.id)),
+  accDetail:d => accDetail(d.id), accEdit:d => accForm(account(d.id)), accAdjust:d => accAdjust(d.id),
   pin:pinSheet, backup:backupSheet, restore:restoreSheet, csv:csvSheet, ics:icsExport, shortcut:shortcutSheet, archive:archiveSheet,
   closeSheet
 };
@@ -750,7 +971,7 @@ async function init(){
   $('#sheetCard').addEventListener('click', onAction);
   $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSheet(); });
   $('#tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) go(b.dataset.route); });
-  $('#addBtn').addEventListener('click', () => route === 'fijos' ? recForm() : movForm());
+  $('#addBtn').addEventListener('click', () => route === 'fijos' ? recForm() : route === 'cuentas' ? accForm() : movForm());
   $('#view').addEventListener('input', e => {
     if (e.target.id === 'movSearch'){ movSearch = e.target.value; $('#movList').innerHTML = movListHtml(); }
   });

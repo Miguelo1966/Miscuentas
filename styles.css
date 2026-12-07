@@ -28,7 +28,7 @@ button,input,select{font:inherit; color:inherit}
 #tabs{position:fixed; left:0; right:0; bottom:0; z-index:6; display:flex; background:var(--card);
   border-top:1px solid var(--line); padding-bottom:env(safe-area-inset-bottom)}
 #tabs button{flex:1; height:var(--tabs-h); border:0; background:none; display:flex; flex-direction:column;
-  align-items:center; justify-content:center; gap:2px; font-size:11px; color:var(--muted); cursor:pointer}
+  align-items:center; justify-content:center; gap:2px; font-size:10.5px; color:var(--muted); cursor:pointer}
 #tabs .ic{font-size:21px; filter:grayscale(1); opacity:.7}
 #tabs button.active{color:var(--accent); font-weight:600}
 #tabs button.active .ic{filter:none; opacity:1}
