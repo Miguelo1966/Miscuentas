@@ -4,7 +4,7 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -430,6 +430,8 @@ const VIEWS = {
       <h3 class="sec">Copias de seguridad</h3><div class="list menu">
         ${item('backup', 'Hacer copia de seguridad cifrada', lb ? 'Última: ' + fmtDate(lb.slice(0, 10)) : 'Nunca')}
         ${item('restore', 'Restaurar desde copia')}</div>
+      <h3 class="sec">Importar</h3><div class="list menu">
+        ${item('importStart', 'Importar extracto bancario', 'Excel o CSV descargado de la banca online')}</div>
       <h3 class="sec">Exportar y recordatorios</h3><div class="list menu">
         ${item('csv', 'Exportar movimientos a Excel (CSV)')}
         ${item('ics', 'Añadir fijos al Calendario del iPhone', 'Avisos del sistema el día antes de cada pago')}
@@ -660,6 +662,7 @@ function accDetail(id){
   if (isDebt && a.debtDate) h += `<div class="row sub"><span>Actualizado</span><span>${fmtDate(a.debtDate)}</span></div>`;
   if (!isInv && !isDebt) h += `<div class="row sub"><span>Saldo de partida</span><span>${money(a.openingBalance)}${a.openingDate ? ' a ' + fmtDate(a.openingDate) : ''}</span></div>`;
   h += `</div><button class="btn primary block" data-act="accAdjust" data-id="${a.id}">${isInv ? 'Actualizar valor' : isDebt ? 'Actualizar capital pendiente' : 'Ajustar saldo con el del banco'}</button>`;
+  if (!isDebt) h += `<button class="btn block" data-act="importStart" data-id="${a.id}">📥 Importar extracto (Excel / CSV)</button>`;
   if (!isDebt) h += `<h3 class="sec">Últimos movimientos</h3>` + (movs.length ? `<div class="list">${movs.map(m => {
       const out = m.kind === 'gasto' || (m.kind === 'traspaso' && m.accountId === id);
       const other = m.kind === 'traspaso' ? (out ? '→ ' : '← ') + accName(account(out ? m.toAccountId : m.accountId)) : '';
@@ -722,6 +725,9 @@ function entForm(e){
   $('#eCancel').onclick = entitiesSheet;
   $('#eSave').onclick = async () => {
     const name = $('#eName').value.trim(); if (!name) return toast('Pon un nombre');
+    const key = x => x.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, '');
+    const twin = S.entities.find(x => x.id !== e.id && key(x.name) === key(name));
+    if (twin && !confirm(`Ya existe una entidad llamada "${twin.name}" (${ENT_TYPE_1[twin.type]}). ¿Crear otra igualmente?`)) return;
     Object.assign(e, {name, type:$('#eType').value, note:$('#eNote').value.trim()});
     if (isNew){ e.id = uid(); S.entities.push(e); }
     await save(); render(); entitiesSheet(); toast('Guardado');
