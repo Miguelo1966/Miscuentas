@@ -1,7 +1,7 @@
 /* Service worker: permite usar la app sin conexión.
    Estrategia "red primero": si hay internet, siempre carga la última versión publicada;
    si no, usa la copia guardada. */
-const CACHE = 'miscuentas-v1.3';
+const CACHE = 'miscuentas-v1.4';
 const ASSETS = ['./', './index.html', './styles.css', './app.js', './import.js', './lib/xlsx.full.min.js', './manifest.json',
   './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png'];
 

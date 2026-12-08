@@ -381,3 +381,115 @@ async function doImport(){
 }
 
 ACTIONS.importStart = d => importStart(d.id);
+
+/* =========================================================
+   Detección automática de gastos e ingresos fijos
+   Busca en el historial movimientos que se repiten con
+   concepto parecido, importe similar y periodicidad regular.
+   ========================================================= */
+const FREQ_STEPS = [1, 2, 3, 4, 6, 12];
+const median = arr => { const s = [...arr].sort((a, b) => a - b), n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : 0; };
+const monthsBetween = (a, b) => daysBetween(a, b) / 30.44;
+const STOP = new Set(['recibo','recibos','domiciliado','domiciliada','domiciliacion','sepa','adeudo','cargo','pago','compra','compras','tarj','tarjeta','transferencia','transf','trf','favor','orden','emitida','recibida','con','por','para','del','las','los','sau','slu','s.a','cuota','mensual','ref','referencia','num','cliente','clientes','core','b2b']);
+const recKey = s => conceptKey(s).split(' ').filter(w => w.length > 2 && !STOP.has(w)).slice(0, 3).join(' ') || shortKey(s);
+const titleCase = s => s.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+
+function detectRecurring(){
+  const t = today(), from = addMonths(t, -24);
+  const groups = {};
+  for (const m of S.movements){
+    if (m.kind === 'traspaso' || m.recurringId || m.date < from || !m.concept) continue;
+    const k = recKey(m.concept); if (!k) continue;
+    const g = `${m.accountId || '-'}|${m.kind}|${k}`;
+    (groups[g] = groups[g] || []).push(m);
+  }
+  const out = [];
+  for (const [gk, list] of Object.entries(groups)){
+    if (list.length < 2) continue;
+    list.sort((a, b) => a.date.localeCompare(b.date));
+    // Una sola entrada por mes como máximo: si hay varias en el mismo mes no es un fijo (p. ej. compras)
+    const perMonth = {};
+    list.forEach(m => perMonth[m.date.slice(0, 7)] = (perMonth[m.date.slice(0, 7)] || 0) + 1);
+    const months = Object.values(perMonth);
+    if (months.filter(n => n > 1).length > Math.max(0, Math.floor(months.length * 0.15))) continue;
+    const gaps = [];
+    for (let i = 1; i < list.length; i++) gaps.push(monthsBetween(list[i - 1].date, list[i].date));
+    const mg = median(gaps);
+    const freq = FREQ_STEPS.find(f => Math.abs(mg - f) <= Math.max(0.25, f * 0.15));
+    if (!freq) continue;
+    const regular = gaps.filter(g => Math.abs(g - freq) <= Math.max(0.3, freq * 0.2)).length / gaps.length;
+    if (regular < 0.7) continue;
+    if (list.length < 3 && freq < 3) continue;        // mensual/bimestral: al menos 3 cargos
+    const amounts = list.map(m => m.amount);
+    const med = median(amounts), lastAmt = amounts[amounts.length - 1];
+    const spread = (Math.max(...amounts) - Math.min(...amounts)) / med;
+    // Variable si más del 20 % de los cargos se alejan más de un 5 % del importe habitual (una paga extra no cuenta)
+    const variable = amounts.filter(x => Math.abs(x - med) > med * 0.05).length > amounts.length * 0.2;
+    if (spread > 1.5) continue;                       // importes demasiado dispares
+    const last = list[list.length - 1];
+    const next = addMonths(last.date, freq);
+    const stale = next < addDays(t, -20);             // debería haber llegado y no está: quizá ya no existe
+    const [acc, kind] = gk.split('|');
+    const mode = key => { const c = {}; list.forEach(m => { if (m[key]) c[m[key]] = (c[m[key]] || 0) + 1; }); return Object.entries(c).sort((a, b) => b[1] - a[1])[0]?.[0] || ''; };
+    const entityId = mode('entityId'), categoryId = mode('categoryId');
+    const name = entity(entityId)?.name || titleCase(recKey(last.concept));
+    // ¿Ya existe un fijo equivalente?
+    const amount = variable ? Math.round(median(amounts.slice(-3)) * 100) / 100 : lastAmt;
+    const exists = S.recurring.find(r => r.kind === kind && (!r.accountId || r.accountId === (acc === '-' ? '' : acc)) &&
+      Math.abs(r.amount - amount) <= Math.max(2, amount * (r.variable || variable ? 0.5 : 0.05)) &&
+      (r.freq === freq) && ((entityId && r.entityId === entityId) || nrm(last.concept).includes(nrm(r.name).split(' ')[0]) || nrm(r.name).includes(recKey(last.concept).split(' ')[0])));
+    out.push({id:gk, kind, accountId:acc === '-' ? '' : acc, name, amount, variable, freq, next, stale, exists,
+      entityId, categoryId, movs:list, count:list.length, lastDate:last.date, include:!stale && !exists});
+  }
+  return out.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'gasto' ? -1 : 1) || b.count - a.count);
+}
+
+function detectSheet(){
+  const found = detectRecurring();
+  if (!found.length){
+    openSheet(`<h2>Detectar fijos</h2><p class="empty">No he encontrado cargos o ingresos que se repitan con regularidad.<br><br>Necesito al menos 3 meses de movimientos importados (o 2 cargos para pagos trimestrales o más espaciados).</p>
+      <div class="actions"><button class="btn" data-act="closeSheet">Cerrar</button></div>`);
+    return;
+  }
+  const row = (p, i) => {
+    const note = p.exists ? `<span class="muted">Ya tienes un fijo parecido: “${esc(p.exists.name)}”</span>`
+      : p.stale ? `<span class="neg">No aparece desde ${fmtDate(p.lastDate)}: puede que ya no exista</span>` : '';
+    return `<div class="item" style="display:block">
+      <div style="display:flex;gap:10px;align-items:flex-start">
+        <input type="checkbox" class="dInc" data-i="${i}" ${p.include ? 'checked' : ''} style="width:22px;height:22px;margin-top:10px;flex:none">
+        <div class="item-main">
+          <input class="dName imp-cat" data-i="${i}" value="${esc(p.name)}" style="margin-top:0;font-weight:600;border:1px solid var(--line)" aria-label="Nombre (editable)">
+          <div class="item-sub">${freqLabel(p.freq)} · ${p.count} cargos · último ${fmtDate(p.lastDate)}${p.accountId ? ' · ' + esc(accName(account(p.accountId))) : ''}</div>
+          <div class="item-sub">Próximo: <b>${fmtDate(p.next)}</b>${p.variable ? ' · importe variable' : ''}${category(p.categoryId) ? ' · ' + esc(category(p.categoryId).name) : ''}</div>
+          ${note ? `<div class="item-sub">${note}</div>` : ''}
+        </div>
+        <div class="item-end ${p.kind === 'gasto' ? 'neg' : 'pos'}">${p.variable ? '≈ ' : ''}${money(p.amount)}</div>
+      </div></div>`;
+  };
+  const g = found.map((p, i) => [p, i]).filter(([p]) => p.kind === 'gasto'), n = found.map((p, i) => [p, i]).filter(([p]) => p.kind === 'ingreso');
+  openSheet(`<h2>Fijos detectados</h2>
+    <p class="help">He encontrado estos movimientos que se repiten. Marca los que quieras dar de alta y corrige el nombre si hace falta. Después podrás editar cualquier detalle en la pestaña Fijos.</p>
+    ${g.length ? `<h3 class="sec">Gastos (${g.length})</h3><div class="list">${g.map(([p, i]) => row(p, i)).join('')}</div>` : ''}
+    ${n.length ? `<h3 class="sec">Ingresos (${n.length})</h3><div class="list">${n.map(([p, i]) => row(p, i)).join('')}</div>` : ''}
+    <div class="actions"><button class="btn" data-act="closeSheet">Cancelar</button><button class="btn primary" id="dGo">Dar de alta</button></div>`);
+  const upd = () => { $('#dGo').textContent = `Dar de alta ${document.querySelectorAll('.dInc:checked').length}`; };
+  document.querySelectorAll('.dInc').forEach(c => c.onchange = upd);
+  upd();
+  $('#dGo').onclick = async () => {
+    let n = 0;
+    document.querySelectorAll('.dInc').forEach(c => {
+      if (!c.checked) return;
+      const p = found[+c.dataset.i];
+      const name = document.querySelector(`.dName[data-i="${c.dataset.i}"]`).value.trim() || p.name;
+      const r = {id:uid(), kind:p.kind, name, amount:p.amount, variable:p.variable, freq:p.freq, start:p.next, end:'',
+        categoryId:p.categoryId, entityId:p.entityId, accountId:p.accountId, toAccountId:'', active:true, skipped:[]};
+      S.recurring.push(r);
+      // Los cargos anteriores quedan vinculados al fijo como historial
+      p.movs.forEach(m => { m.recurringId = r.id; m.dueDate = m.date; });
+      n++;
+    });
+    if (!n) return toast('No has marcado ninguno');
+    await commit(`${n} fijos dados de alta`);
+  };
+}
+ACTIONS.detectFixed = detectSheet;

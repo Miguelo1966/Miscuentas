@@ -4,7 +4,7 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -383,7 +383,7 @@ const VIEWS = {
       }).join('') + `</div>`;
     };
     const yearG = S.recurring.filter(r => r.active && r.kind === 'gasto').reduce((a, r) => a + r.amount * 12 / r.freq, 0);
-    let h = `<div class="card"><div class="row"><span>Gastos fijos al año</span><b class="neg">${money(yearG)}</b></div>`;
+    let h = `<button class="btn block" data-act="detectFixed" style="margin:0 0 12px">🔍 Detectar fijos en mis movimientos</button><div class="card"><div class="row"><span>Gastos fijos al año</span><b class="neg">${money(yearG)}</b></div>`;
     if (S.settings.prorrateo) h += `<div class="row sub"><span>Prorrateado al mes</span><span>${money(proratedMonthly('gasto'))}</span></div>
       <div class="row sub"><span>Ingresos fijos prorrateados al mes</span><span>${money(proratedMonthly('ingreso'))}</span></div>`;
     h += `</div>`;
