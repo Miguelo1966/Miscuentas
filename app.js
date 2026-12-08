@@ -4,7 +4,7 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -117,7 +117,7 @@ function defaultState(){
   const cat = (name, kind) => ({id:uid(), name, kind});
   return {
     schema:2,
-    settings:{prorrateo:true, pinHash:null, pinSalt:null, lastBackup:null},
+    settings:{prorrateo:true, pinHash:null, pinSalt:null, lastBackup:null, aiKey:'', aiModel:'', keepTicketPhotos:true},
     entities:[ent('Kutxabank','banco'), ent('Santander','banco'), ent('CaixaBank','banco'), ent('Caja Laboral','banco'),
               ent('Iberdrola','proveedor'), ent('Naturgas','proveedor'), ent('Movistar','proveedor')],
     categories:[
@@ -131,7 +131,7 @@ function defaultState(){
   };
 }
 function migrate(st){
-  st.settings = Object.assign({prorrateo:true, pinHash:null, pinSalt:null, lastBackup:null}, st.settings || {});
+  st.settings = Object.assign({prorrateo:true, pinHash:null, pinSalt:null, lastBackup:null, aiKey:'', aiModel:'', keepTicketPhotos:true}, st.settings || {});
   ['entities','categories','accounts','recurring','movements'].forEach(k => { if (!Array.isArray(st[k])) st[k] = []; });
   if ((st.schema || 1) < 2){
     // v1.0 guardaba el banco directamente: se crea una "Cuenta corriente" por cada banco usado
@@ -286,6 +286,7 @@ function movRow(m){
     ? [fmtDate(m.date), `${accName(a) || '?'} → ${accName(account(m.toAccountId)) || '?'}`]
     : [fmtDate(m.date), c && m.concept ? c.name : '', e ? e.name : '', accName(a)];
   if (m.recurringId) parts.push('🔁');
+  if (m.items) parts.push('🧾 ' + m.items.length);
   return `<div class="item" data-act="editMov" data-id="${m.id}">
     <div class="item-main"><div class="item-title">${esc(title)}</div><div class="item-sub">${parts.filter(Boolean).map(esc).join(' · ')}</div></div>
     <div class="item-end ${clsOf(m.kind)}">${signOf(m.kind)}${money(m.amount)}</div></div>`;
@@ -360,7 +361,7 @@ const VIEWS = {
 
   movimientos(){
     const ms = monthMovs(movMonth);
-    let h = monthNav('movimientos', movMonth);
+    let h = `<button class="btn block" data-act="ticketStart" style="margin:0 0 12px">📷 Leer ticket de compra</button>` + monthNav('movimientos', movMonth);
     h += `<div class="cards"><div class="card stat"><span>Ingresos</span><b class="pos">${money(total(ms, 'ingreso'))}</b></div>
           <div class="card stat"><span>Gastos</span><b class="neg">${money(total(ms, 'gasto'))}</b></div></div>`;
     h += `<input class="search" id="movSearch" type="search" placeholder="Buscar concepto, categoría, entidad…" value="${esc(movSearch)}">`;
@@ -431,7 +432,8 @@ const VIEWS = {
         ${item('backup', 'Hacer copia de seguridad cifrada', lb ? 'Última: ' + fmtDate(lb.slice(0, 10)) : 'Nunca')}
         ${item('restore', 'Restaurar desde copia')}</div>
       <h3 class="sec">Importar</h3><div class="list menu">
-        ${item('importStart', 'Importar extracto bancario', 'Excel o CSV descargado de la banca online')}</div>
+        ${item('importStart', 'Importar extracto bancario', 'Excel o CSV descargado de la banca online')}
+        ${item('aiSetup', 'Lectura de tickets (IA)', S.settings.aiKey ? 'Clave de Gemini configurada' : 'Configura tu clave gratuita de Gemini')}</div>
       <h3 class="sec">Exportar y recordatorios</h3><div class="list menu">
         ${item('csv', 'Exportar movimientos a Excel (CSV)')}
         ${item('ics', 'Añadir fijos al Calendario del iPhone', 'Avisos del sistema el día antes de cada pago')}
@@ -459,7 +461,7 @@ function accRow(a){
 function movListHtml(){
   const q = movSearch.trim().toLowerCase();
   let ms = monthMovs(movMonth);
-  if (q) ms = ms.filter(m => [m.concept, m.note, category(m.categoryId)?.name, entity(m.entityId)?.name, accName(account(m.accountId)), accName(account(m.toAccountId)), String(m.amount).replace('.', ',')]
+  if (q) ms = ms.filter(m => [m.concept, m.note, m.store, ...(m.items || []).map(i => i.name), category(m.categoryId)?.name, entity(m.entityId)?.name, accName(account(m.accountId)), accName(account(m.toAccountId)), String(m.amount).replace('.', ',')]
     .some(x => (x || '').toLowerCase().includes(q)));
   ms.sort((a, b) => b.date.localeCompare(a.date));
   return ms.length ? `<div class="list">${ms.map(movRow).join('')}</div>` : `<p class="empty">No hay movimientos${q ? ' que coincidan' : ' este mes'}.</p>`;
@@ -491,6 +493,8 @@ function movForm(m){
   m = m || {kind:'gasto', amount:'', date:today(), concept:'', categoryId:'', entityId:'', accountId:'', toAccountId:'', note:''};
   let kind = m.kind;
   openSheet(`<h2>${isNew ? 'Nuevo movimiento' : 'Editar movimiento'}</h2>
+    ${isNew ? '<button class="btn block" data-act="ticketStart" style="margin:0 0 12px">📷 Leer ticket con la cámara</button>' : ''}
+    ${m.items ? `<button class="btn block" data-act="ticketView" data-id="${m.id}" style="margin:0 0 12px">🧾 Ver ticket · ${esc(m.store || '')} · ${m.items.length} productos</button>` : ''}
     ${segHtml('fKind', kind, K3)}
     <label>Importe (€)<input id="fAmount" inputmode="decimal" value="${m.amount !== '' ? numES(m.amount) : ''}" placeholder="0,00"></label>
     <label>Fecha<input id="fDate" type="date" value="${m.date}"></label>
@@ -554,6 +558,7 @@ function movForm(m){
   };
   if (!isNew) $('#fDel').onclick = async () => {
     if (!confirm('¿Eliminar este movimiento?')) return;
+    if (m.hasPhoto) await kvSet('img:' + m.id, null);
     S.movements = S.movements.filter(x => x.id !== m.id); await commit('Eliminado');
   };
 }
@@ -983,6 +988,7 @@ function archiveSheet(){
       const b = document.createElement('button'); b.className = 'btn danger block'; b.id = 'aDel'; b.textContent = `Borrar ${y} de la app`;
       b.onclick = async () => {
         if (!confirm(`Se borrarán definitivamente ${list.length} movimientos de ${y}. ¿Continuar?`)) return;
+        for (const m of S.movements) if (m.hasPhoto && m.date.startsWith(y)) await kvSet('img:' + m.id, null);
         S.movements = S.movements.filter(m => !m.date.startsWith(y));
         S.recurring.forEach(r => r.skipped = r.skipped.filter(d => !d.startsWith(y)));
         await commit(`${y} archivado`);
