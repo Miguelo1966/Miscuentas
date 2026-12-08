@@ -4,7 +4,7 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -152,7 +152,15 @@ function migrate(st){
 async function save(){ await kvSet('state', S); }
 const entity = id => S.entities.find(e => e.id === id);
 const category = id => S.categories.find(c => c.id === id);
-const banks = () => S.entities.filter(e => e.type === 'banco').sort(byName);
+const byOrder = (a, b) => ((a.order ?? 1e9) - (b.order ?? 1e9)) || byName(a, b);
+const banks = () => S.entities.filter(e => e.type === 'banco').sort(byOrder);
+const bankAccounts = bid => S.accounts.filter(a => a.bankId === bid).sort(byOrder);
+function moveInList(list, id, dir){
+  list.forEach((x, i) => x.order = i);
+  const i = list.findIndex(x => x.id === id), j = i + dir;
+  if (i < 0 || j < 0 || j >= list.length) return false;
+  list[i].order = j; list[j].order = i; return true;
+}
 const account = id => S.accounts.find(a => a.id === id);
 function accName(a, withBank = true){
   if (!a) return '';
@@ -163,7 +171,7 @@ const operable = a => !DEBT.includes(a.type);
 function accountOpts(sel, empty){
   let h = empty !== undefined ? `<option value="">${esc(empty)}</option>` : '';
   for (const b of banks()){
-    const list = S.accounts.filter(a => a.bankId === b.id && operable(a) && (a.active || a.id === sel)).sort(byName);
+    const list = bankAccounts(b.id).filter(a => operable(a) && (a.active || a.id === sel));
     if (list.length) h += `<optgroup label="${esc(b.name)}">` + list.map(a => `<option value="${a.id}" ${a.id === sel ? 'selected' : ''}>${esc(accName(a, false))}</option>`).join('') + `</optgroup>`;
   }
   return h;
@@ -233,7 +241,8 @@ let route = 'inicio';
 let curMonth = today().slice(0, 7);
 let movMonth = curMonth;
 let movSearch = '';
-function go(r){ route = r; if (location.hash !== '#' + r) history.replaceState(null, '', '#' + r); render(); window.scrollTo(0, 0); }
+let sortMode = false;
+function go(r){ route = r; sortMode = false; if (location.hash !== '#' + r) history.replaceState(null, '', '#' + r); render(); window.scrollTo(0, 0); }
 function render(){
   $('#title').textContent = TITLES[route];
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.route === route));
@@ -391,13 +400,19 @@ const VIEWS = {
       <div class="row"><span>Deudas</span><span class="neg">${money(neg)}</span></div>
       <div class="row"><span>Patrimonio neto</span><b>${money(pos + neg)}</b></div></div>`;
     if (!banks().length) return h + `<p class="empty">Primero da de alta tus bancos en Ajustes → Entidades.</p>`;
-    if (!S.accounts.length) h += `<p class="empty">Aún no hay cuentas. Pulsa + para añadir la primera.</p>`;
-    for (const b of banks()){
-      const list = S.accounts.filter(a => a.bankId === b.id).sort((x, y) => (y.active - x.active) || byName(x, y));
-      if (!list.length) continue;
+    if (!S.accounts.length) return h + `<p class="empty">Aún no hay cuentas. Pulsa + para añadir la primera.</p>`;
+    h += `<div class="sortbar">${sortMode ? '<span class="muted">Usa las flechas para cambiar el orden</span><button class="mini" data-act="sortToggle">Listo</button>'
+      : '<span></span><button class="mini ghost" data-act="sortToggle">↕ Ordenar</button>'}</div>`;
+    const bl = banks().filter(b => bankAccounts(b.id).length);
+    bl.forEach((b, bi) => {
+      const list = bankAccounts(b.id);
       const tot = list.filter(a => a.active).reduce((s, a) => s + accountBalance(a), 0);
-      h += `<div class="sec row" style="text-transform:none"><span>${esc(b.name)}</span><span>${money(tot)}</span></div><div class="list">` + list.map(accRow).join('') + `</div>`;
-    }
+      const arrows = (act, id, first, last) => `<span class="arrows"><button class="arrow" data-act="${act}" data-id="${id}" data-dir="-1" ${first ? 'disabled' : ''}>▲</button><button class="arrow" data-act="${act}" data-id="${id}" data-dir="1" ${last ? 'disabled' : ''}>▼</button></span>`;
+      h += `<div class="sec row" style="text-transform:none"><span>${esc(b.name)}</span>${sortMode ? arrows('moveBank', b.id, bi === 0, bi === bl.length - 1) : `<span>${money(tot)}</span>`}</div><div class="list">`
+        + list.map((a, ai) => sortMode
+          ? `<div class="item ${a.active ? '' : 'off'}"><div class="item-main"><div class="item-title">${esc(a.name)}</div><div class="item-sub">${ACC_TYPES[a.type]}</div></div>${arrows('moveAcc', a.id, ai === 0, ai === list.length - 1)}</div>`
+          : accRow(a)).join('') + `</div>`;
+    });
     return h;
   },
 
@@ -619,8 +634,9 @@ function accForm(a, presetBank){
       const d = parseAmount($('#aDebt').value); if (d === null || d < 0) return toast('Capital pendiente no válido');
       upd.debt = d; upd.debtDate = $('#aDebtDate').value || today();
     }
+    if (!isNew && upd.bankId !== a.bankId) upd.order = bankAccounts(upd.bankId).length;
     Object.assign(a, upd);
-    if (isNew){ a.id = uid(); S.accounts.push(a); }
+    if (isNew){ a.id = uid(); a.order = bankAccounts(a.bankId).length; S.accounts.push(a); }
     await commit('Guardado');
   };
   if (!isNew) $('#aDel').onclick = async () => {
@@ -945,6 +961,9 @@ const ACTIONS = {
   entities:entitiesSheet, newEnt:() => entForm(), editEnt:d => entForm(S.entities.find(e => e.id === d.id)),
   categories:categoriesSheet, newCat:() => catForm(), editCat:d => catForm(S.categories.find(c => c.id === d.id)),
   accDetail:d => accDetail(d.id), accEdit:d => accForm(account(d.id)), accAdjust:d => accAdjust(d.id),
+  sortToggle:() => { sortMode = !sortMode; render(); },
+  moveBank:async d => { if (moveInList(banks().filter(b => bankAccounts(b.id).length), d.id, +d.dir)){ await save(); render(); } },
+  moveAcc:async d => { const a = account(d.id); if (a && moveInList(bankAccounts(a.bankId), d.id, +d.dir)){ await save(); render(); } },
   pin:pinSheet, backup:backupSheet, restore:restoreSheet, csv:csvSheet, ics:icsExport, shortcut:shortcutSheet, archive:archiveSheet,
   closeSheet
 };
