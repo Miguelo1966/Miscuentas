@@ -4,7 +4,7 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -246,7 +246,7 @@ function go(r){ route = r; sortMode = false; if (location.hash !== '#' + r) hist
 function render(){
   $('#title').textContent = TITLES[route];
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.route === route));
-  $('#addBtn').style.visibility = route === 'ajustes' ? 'hidden' : 'visible';
+  $('#addBtn').style.visibility = (route === 'ajustes' || route === 'analisis') ? 'hidden' : 'visible';
   $('#view').innerHTML = VIEWS[route]();
 }
 
@@ -320,6 +320,7 @@ const VIEWS = {
     }
     const od = overdue();
     if (od.length) h += `<h3 class="sec">Vencidos sin registrar (${od.length})</h3><div class="list">${od.map(occRow).join('')}</div>`;
+    if (typeof insightsCard === 'function') h += insightsCard();
     const nx = agenda(t, addDays(t, 7)).filter(o => !o.skipped);
     h += `<h3 class="sec">Próximos 7 días</h3>` + (nx.length ? `<div class="list">${nx.map(occRow).join('')}</div>` : `<p class="empty">Nada previsto.</p>`);
     const byCat = {};

@@ -80,12 +80,14 @@ const TICKET_SCHEMA = {
   },
   required:['items']
 };
-async function geminiReadTicket(dataUrls){
+function geminiReadTicket(dataUrls){
+  return geminiJSON([{text:TICKET_PROMPT}, ...dataUrls.map(d => ({inline_data:{mime_type:'image/jpeg', data:d.split(',')[1]}}))], TICKET_SCHEMA);
+}
+// Llamada genérica a Gemini que devuelve JSON según un esquema
+async function geminiJSON(parts, schema){
   const key = S.settings.aiKey;
-  const body = {
-    contents:[{role:'user', parts:[{text:TICKET_PROMPT}, ...dataUrls.map(d => ({inline_data:{mime_type:'image/jpeg', data:d.split(',')[1]}}))]}],
-    generationConfig:{temperature:0, responseMimeType:'application/json', responseSchema:TICKET_SCHEMA}
-  };
+  if (!key) throw new Error('Configura la clave de Gemini en Ajustes → Lectura de tickets');
+  const body = {contents:[{role:'user', parts}], generationConfig:{temperature:0, responseMimeType:'application/json', responseSchema:schema}};
   const chain = S.settings.aiModel ? [S.settings.aiModel, ...MODEL_CHAIN.filter(m => m !== S.settings.aiModel)] : MODEL_CHAIN;
   let lastErr;
   for (const model of chain){
@@ -99,16 +101,16 @@ async function geminiReadTicket(dataUrls){
     if (r.status === 400 || r.status === 403){
       const t = await r.text();
       if (/API key|API_KEY|permission/i.test(t)) throw new Error('La clave de Gemini no es válida. Revísala en Ajustes → Lectura de tickets.');
-      lastErr = new Error('Gemini no pudo procesar la imagen (' + r.status + ')'); continue;
+      lastErr = new Error('Gemini no pudo procesar la petición (' + r.status + ')'); continue;
     }
     if (!r.ok){ lastErr = new Error('Error de Gemini ' + r.status); continue; }
     const j = await r.json();
     const txt = j.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
-    if (!txt) throw new Error('Gemini no devolvió datos. Prueba con una foto más nítida.');
+    if (!txt) throw new Error('Gemini no devolvió datos. Inténtalo de nuevo (con una foto más nítida si es un ticket).');
     S.settings.aiModel = model;
     return JSON.parse(txt);
   }
-  throw lastErr || new Error('No se pudo leer el ticket');
+  throw lastErr || new Error('No se pudo completar la consulta a Gemini');
 }
 
 /* ---------- Normalización del resultado ---------- */

@@ -1,8 +1,8 @@
 /* Service worker: permite usar la app sin conexión.
    Estrategia "red primero": si hay internet, siempre carga la última versión publicada;
    si no, usa la copia guardada. */
-const CACHE = 'miscuentas-v1.6';
-const ASSETS = ['./', './index.html', './styles.css', './app.js', './import.js', './tickets.js', './lib/xlsx.full.min.js', './manifest.json',
+const CACHE = 'miscuentas-v1.7';
+const ASSETS = ['./', './index.html', './styles.css', './app.js', './import.js', './tickets.js', './analysis.js', './lib/xlsx.full.min.js', './manifest.json',
   './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', e => {

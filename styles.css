@@ -129,3 +129,7 @@ button,input,select{font:inherit; color:inherit}
 
 .imp-cat{display:block; width:100%; margin-top:8px; border:0; border-radius:8px; padding:8px; background:var(--bg); font-size:15px}
 .sheet-card label.item{display:flex; margin:0; color:var(--text); font-size:16px}
+
+.tip{display:flex; gap:10px; padding:8px 0; border-bottom:1px solid var(--line); font-size:15px}
+.tip:last-of-type{border-bottom:0}
+.tip>span{font-size:20px; flex:none}
