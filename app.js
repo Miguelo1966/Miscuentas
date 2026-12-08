@@ -4,7 +4,7 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -500,21 +500,57 @@ function movForm(m){
     <label class="acc-label">Cuenta<select id="fAcc">${accountOpts(m.accountId, '— Ninguna —')}</select></label>
     <label class="only-tr">Hacia la cuenta<select id="fTo">${accountOpts(m.toAccountId, '— Elige —')}</select></label>
     <label>Nota<input id="fNote" value="${esc(m.note)}"></label>
-    ${m.recurringId ? `<p class="help">Registro de un fijo (vencimiento ${fmtDate(m.dueDate)}). Si lo eliminas, volverá a aparecer como pendiente.</p>` : ''}
+    <label>Puntual o periódico<select id="fRec"></select></label>
+    <div id="fNewRec" class="hidden">
+      <label>Periodicidad del nuevo fijo<select id="fFreq">${FREQS.map(f => `<option value="${f[0]}">${f[1]}</option>`).join('')}</select></label>
+      <label class="check"><input type="checkbox" id="fVar"> El importe varía (luz, agua…)</label>
+      <p class="help">Se creará un fijo con este importe y el próximo cargo se calculará a partir de la fecha de este movimiento.</p></div>
+    ${m.recurringId ? `<p class="help">Vinculado al fijo con vencimiento ${fmtDate(m.dueDate)}. Si lo eliminas o lo pasas a puntual, ese vencimiento volverá a aparecer como pendiente.</p>` : ''}
     <div class="actions">${!isNew ? '<button class="btn danger" id="fDel">Eliminar</button>' : ''}<button class="btn" id="fCancel">Cancelar</button><button class="btn primary" id="fSave">Guardar</button></div>`);
+  const fillRec = sel => {
+    const list = S.recurring.filter(r => r.kind === kind).sort(byName);
+    $('#fRec').innerHTML = `<option value="">Puntual</option>` +
+      (list.length ? `<optgroup label="Periódico: vincular a un fijo">` + list.map(r => `<option value="${r.id}" ${r.id === sel ? 'selected' : ''}>🔁 ${esc(r.name)} (${freqLabel(r.freq).toLowerCase()})${r.active ? '' : ' · inactivo'}</option>`).join('') + `</optgroup>` : '') +
+      `<option value="__new">➕ Periódico: crear fijo nuevo</option>`;
+    $('#fNewRec').classList.toggle('hidden', $('#fRec').value !== '__new');
+  };
+  fillRec(m.recurringId);
+  $('#fRec').onchange = () => $('#fNewRec').classList.toggle('hidden', $('#fRec').value !== '__new');
   toggleKindFields(kind);
-  bindSeg('fKind', k => { kind = k; toggleKindFields(kind, '#fCat'); });
+  bindSeg('fKind', k => { kind = k; toggleKindFields(kind, '#fCat'); fillRec(''); });
   $('#fCancel').onclick = closeSheet;
   $('#fSave').onclick = async () => {
     const amount = parseAmount($('#fAmount').value);
     if (!amount || amount <= 0) return toast('Introduce un importe válido');
     const date = $('#fDate').value; if (!date) return toast('Introduce la fecha');
+    const recSel = $('#fRec').value;
     const acc = $('#fAcc').value, to = $('#fTo').value;
     if (kind === 'traspaso' && (!acc || !to || acc === to)) return toast('Elige dos cuentas distintas');
     Object.assign(m, {kind, amount, date, concept:$('#fConcept').value.trim(), note:$('#fNote').value.trim(), accountId:acc,
       categoryId:kind === 'traspaso' ? '' : $('#fCat').value, entityId:kind === 'traspaso' ? '' : $('#fEnt').value, toAccountId:kind === 'traspaso' ? to : ''});
     if (isNew){ m.id = uid(); S.movements.push(m); }
-    await commit('Guardado');
+    let msg = 'Guardado';
+    if (!recSel){
+      if (m.recurringId) msg = 'Guardado como puntual';
+      delete m.recurringId; delete m.dueDate;
+    } else if (recSel === '__new'){
+      const freq = Number($('#fFreq').value);
+      const r = {id:uid(), kind, name:m.concept || category(m.categoryId)?.name || KIND_LABEL[kind], amount, variable:$('#fVar').checked,
+        freq, start:addMonths(date, freq), end:'', categoryId:m.categoryId, entityId:m.entityId, accountId:m.accountId,
+        toAccountId:m.toAccountId || '', active:true, skipped:[]};
+      S.recurring.push(r);
+      m.recurringId = r.id; m.dueDate = date;
+      msg = `Fijo “${r.name}” creado (próximo: ${fmtDate(r.start)})`;
+    } else if (recSel !== m.recurringId || date !== m.date){
+      // Vincula al vencimiento más cercano que no esté ya registrado por otro movimiento
+      const r = S.recurring.find(x => x.id === recSel);
+      const cand = r ? occurrences({...r, active:true}, addDays(date, -45), addDays(date, 45))
+        .filter(d => { const pm = paidMovement(r.id, d); return !pm || pm.id === m.id; })
+        .sort((a, b) => Math.abs(daysBetween(a, date)) - Math.abs(daysBetween(b, date))) : [];
+      m.recurringId = recSel; m.dueDate = cand[0] || date;
+      msg = `Vinculado a “${r?.name || ''}”`;
+    }
+    await commit(msg);
   };
   if (!isNew) $('#fDel').onclick = async () => {
     if (!confirm('¿Eliminar este movimiento?')) return;
