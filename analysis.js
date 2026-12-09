@@ -57,7 +57,7 @@ ${batch.map(n => '- ' + n).join('\n')}`;
 /* ---------- Consejos ---------- */
 function insights(){
   const t = today(), out = [];
-  const gas = S.movements.filter(m => m.kind === 'gasto');
+  const gas = S.movements.filter(isGastoCalc);
   // 1. Categorías: últimos 30 días frente a la media de los 90 anteriores
   if (gas.some(m => m.date <= addDays(t, -100))){
     const sumBy = (from, to) => { const o = {}; gas.forEach(m => { if (m.date > from && m.date <= to){ const k = category(m.categoryId)?.name || 'Sin categoría'; o[k] = (o[k] || 0) + m.amount; } }); return o; };
@@ -162,7 +162,7 @@ VIEWS.analisis = function(){
   // Supermercados
   const from = addDays(t, -90), shops = {};
   const comidaIds = S.categories.filter(c => ['Comida', 'Droguería'].includes(c.name)).map(c => c.id);
-  S.movements.filter(m => m.kind === 'gasto' && m.date > from && (m.store || comidaIds.includes(m.categoryId))).forEach(m => {
+  S.movements.filter(m => isGastoCalc(m) && m.date > from && (m.store || comidaIds.includes(m.categoryId))).forEach(m => {
     const k = m.store || entity(m.entityId)?.name || storeFromConcept(m.concept) || 'Otros (sin identificar)';
     shops[k] = shops[k] || {n:0, s:0}; shops[k].n++; shops[k].s += m.amount;
   });

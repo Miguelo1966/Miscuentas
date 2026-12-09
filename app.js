@@ -4,7 +4,7 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.8.0';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -228,7 +228,13 @@ function agenda(from, to){
 const overdue = () => { const t = today(); return agenda(addDays(t, -60), addDays(t, -1)).filter(o => !o.paid && !o.skipped); };
 const proratedMonthly = kind => S.recurring.filter(r => r.active && r.kind === kind).reduce((a, r) => a + r.amount / r.freq, 0);
 const monthMovs = ym => S.movements.filter(m => m.date.startsWith(ym));
-const total = (arr, kind) => arr.filter(m => m.kind === kind).reduce((a, m) => a + m.amount, 0);
+// ¿Cuenta en los cálculos de gastos/ingresos? (el saldo de las cuentas no se ve afectado)
+const isGastoCalc = m => (m.kind === 'gasto' && !m.excl) || (m.kind === 'traspaso' && !!m.countAsGasto);
+const isIngresoCalc = m => m.kind === 'ingreso' && !m.excl;
+const counts = m => m.kind === 'traspaso' ? !!m.countAsGasto : !m.excl;
+const total = (arr, kind) => arr.filter(kind === 'gasto' ? isGastoCalc : kind === 'ingreso' ? isIngresoCalc : (m => m.kind === kind)).reduce((a, m) => a + m.amount, 0);
+const catOpts = (kind, sel) => opts(cats(kind), sel, '— Sin categoría —') + `<option value="__newcat">➕ Nueva categoría…</option>`;
+const uncategorized = () => S.movements.filter(m => !m.categoryId && counts(m));
 const occAmount = list => list.reduce((a, o) => a + o.r.amount, 0);
 function personBalance(eid){
   // >0: te debe dinero; <0: le debes tú
@@ -287,9 +293,11 @@ function movRow(m){
     : [fmtDate(m.date), c && m.concept ? c.name : '', e ? e.name : '', accName(a)];
   if (m.recurringId) parts.push('🔁');
   if (m.items) parts.push('🧾 ' + m.items.length);
+  if (m.excl) parts.push('⊘ no computa');
+  if (m.kind === 'traspaso' && m.countAsGasto) parts.push('cuenta como gasto');
   return `<div class="item" data-act="editMov" data-id="${m.id}">
     <div class="item-main"><div class="item-title">${esc(title)}</div><div class="item-sub">${parts.filter(Boolean).map(esc).join(' · ')}</div></div>
-    <div class="item-end ${clsOf(m.kind)}">${signOf(m.kind)}${money(m.amount)}</div></div>`;
+    <div class="item-end ${counts(m) || m.kind === 'traspaso' ? clsOf(m.kind) : 'muted'}">${signOf(m.kind)}${money(m.amount)}</div></div>`;
 }
 
 /* ---------- Vistas ---------- */
@@ -312,7 +320,7 @@ const VIEWS = {
     h += `</div>`;
     if (S.settings.prorrateo){
       const fx = proratedMonthly('gasto');
-      const punt = ms.filter(x => x.kind === 'gasto' && !x.recurringId).reduce((a, x) => a + x.amount, 0);
+      const punt = ms.filter(x => isGastoCalc(x) && !x.recurringId).reduce((a, x) => a + x.amount, 0);
       h += `<div class="card"><h3>Vista prorrateada</h3>
         <div class="row"><span>Gastos fijos prorrateados</span><span>${money(fx)}</span></div>
         <div class="row"><span>Gastos puntuales del mes</span><span>${money(punt)}</span></div>
@@ -324,12 +332,12 @@ const VIEWS = {
     const nx = agenda(t, addDays(t, 7)).filter(o => !o.skipped);
     h += `<h3 class="sec">Próximos 7 días</h3>` + (nx.length ? `<div class="list">${nx.map(occRow).join('')}</div>` : `<p class="empty">Nada previsto.</p>`);
     const byCat = {};
-    ms.filter(x => x.kind === 'gasto').forEach(x => { const k = category(x.categoryId)?.name || 'Sin categoría'; byCat[k] = (byCat[k] || 0) + x.amount; });
+    ms.filter(isGastoCalc).forEach(x => { const k = category(x.categoryId)?.name || 'Sin categoría'; byCat[k] = (byCat[k] || 0) + x.amount; });
     const rows = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
     if (rows.length){
       const max = rows[0][1];
       h += `<h3 class="sec">Gasto por categoría</h3><div class="card">` + rows.map(([k, v]) =>
-        `<div class="barrow"><div class="row"><span>${esc(k)}</span><span>${money(v)}</span></div><div class="bar" style="width:${Math.max(3, v / max * 100)}%"></div></div>`).join('') + `</div>`;
+        `<div class="barrow" data-act="catMonth" data-cat="${esc(k)}" style="cursor:pointer"><div class="row"><span>${esc(k)}${k === 'Sin categoría' ? ' <span class="badge ok">asignar ›</span>' : ''}</span><span>${money(v)} ›</span></div><div class="bar" style="width:${Math.max(3, v / max * 100)}%"></div></div>`).join('') + `</div>`;
     }
     if (!S.recurring.length && !S.movements.length)
       h += `<div class="card help"><b>Primeros pasos</b><ol>
@@ -362,7 +370,9 @@ const VIEWS = {
 
   movimientos(){
     const ms = monthMovs(movMonth);
-    let h = `<button class="btn block" data-act="ticketStart" style="margin:0 0 12px">📷 Leer ticket de compra</button>` + monthNav('movimientos', movMonth);
+    const nUnc = uncategorized().length;
+    let h = `<button class="btn block" data-act="ticketStart" style="margin:0 0 12px">📷 Leer ticket de compra</button>` +
+      (nUnc ? `<button class="btn block" data-act="uncat" style="margin:0 0 12px">🏷️ Asignar categoría · ${nUnc} sin categoría</button>` : '') + monthNav('movimientos', movMonth);
     h += `<div class="cards"><div class="card stat"><span>Ingresos</span><b class="pos">${money(total(ms, 'ingreso'))}</b></div>
           <div class="card stat"><span>Gastos</span><b class="neg">${money(total(ms, 'gasto'))}</b></div></div>`;
     h += `<input class="search" id="movSearch" type="search" placeholder="Buscar concepto, categoría, entidad…" value="${esc(movSearch)}">`;
@@ -481,7 +491,7 @@ function toggleKindFields(kind, catSel){
   document.querySelectorAll('.only-gi').forEach(x => x.classList.toggle('hidden', kind === 'traspaso'));
   document.querySelectorAll('.only-tr').forEach(x => x.classList.toggle('hidden', kind !== 'traspaso'));
   const lab = document.querySelector('.acc-label'); if (lab) lab.firstChild.textContent = kind === 'traspaso' ? 'Desde la cuenta' : 'Cuenta';
-  if (catSel && kind !== 'traspaso') $(catSel).innerHTML = opts(cats(kind), '', '— Sin categoría —');
+  if (catSel){ const k = kind === 'traspaso' ? 'gasto' : kind; $(catSel).innerHTML = catOpts(k, ''); $(catSel).dataset.kind = k; }
 }
 function bindSeg(id, onChange){
   $('#' + id).onclick = e => { const b = e.target.closest('button'); if (!b) return; [...$('#' + id).children].forEach(x => x.classList.toggle('on', x === b)); onChange(b.dataset.k); };
@@ -500,11 +510,12 @@ function movForm(m){
     <label>Importe (€)<input id="fAmount" inputmode="decimal" value="${m.amount !== '' ? numES(m.amount) : ''}" placeholder="0,00"></label>
     <label>Fecha<input id="fDate" type="date" value="${m.date}"></label>
     <label>Concepto<input id="fConcept" value="${esc(m.concept)}" placeholder="p. ej. Compra Mercadona"></label>
-    <label class="only-gi">Categoría<select id="fCat">${opts(cats(kind === 'traspaso' ? 'gasto' : kind), m.categoryId, '— Sin categoría —')}</select></label>
+    <label id="fCatWrap">Categoría<select id="fCat" data-kind="${kind === 'traspaso' ? 'gasto' : kind}">${catOpts(kind === 'traspaso' ? 'gasto' : kind, m.categoryId)}</select></label>
     <label class="only-gi">Proveedor / persona<select id="fEnt">${opts(others(), m.entityId, '— Ninguno —')}</select></label>
     <label class="acc-label">Cuenta<select id="fAcc">${accountOpts(m.accountId, '— Ninguna —')}</select></label>
     <label class="only-tr">Hacia la cuenta<select id="fTo">${accountOpts(m.toAccountId, '— Elige —')}</select></label>
     <label>Nota<input id="fNote" value="${esc(m.note)}"></label>
+    <label class="check"><input type="checkbox" id="fCount"><span id="fCountLbl"></span></label>
     <label>Puntual o periódico<select id="fRec"></select></label>
     <div id="fNewRec" class="hidden">
       <label>Periodicidad del nuevo fijo<select id="fFreq">${FREQS.map(f => `<option value="${f[0]}">${f[1]}</option>`).join('')}</select></label>
@@ -520,9 +531,19 @@ function movForm(m){
     $('#fNewRec').classList.toggle('hidden', $('#fRec').value !== '__new');
   };
   fillRec(m.recurringId);
+  const updCount = (reset) => {
+    if (reset) $('#fCount').checked = kind !== 'traspaso';
+    $('#fCountLbl').innerHTML = kind === 'traspaso'
+      ? 'Contar como <b>gasto</b> en los totales (p. ej. dinero que sale para otra persona)'
+      : `Contar en los totales de ${kind === 'gasto' ? 'gastos' : 'ingresos'} <span class="muted">(desmárcalo en transferencias entre tus cuentas, reembolsos…)</span>`;
+    $('#fCatWrap').classList.toggle('hidden', kind === 'traspaso' && !$('#fCount').checked);
+  };
+  $('#fCount').checked = counts(m);
+  $('#fCount').onchange = () => updCount(false);
   $('#fRec').onchange = () => $('#fNewRec').classList.toggle('hidden', $('#fRec').value !== '__new');
   toggleKindFields(kind);
-  bindSeg('fKind', k => { kind = k; toggleKindFields(kind, '#fCat'); fillRec(''); });
+  updCount(false);
+  bindSeg('fKind', k => { kind = k; toggleKindFields(kind, '#fCat'); fillRec(''); updCount(true); });
   $('#fCancel').onclick = closeSheet;
   $('#fSave').onclick = async () => {
     const amount = parseAmount($('#fAmount').value);
@@ -532,7 +553,11 @@ function movForm(m){
     const acc = $('#fAcc').value, to = $('#fTo').value;
     if (kind === 'traspaso' && (!acc || !to || acc === to)) return toast('Elige dos cuentas distintas');
     Object.assign(m, {kind, amount, date, concept:$('#fConcept').value.trim(), note:$('#fNote').value.trim(), accountId:acc,
-      categoryId:kind === 'traspaso' ? '' : $('#fCat').value, entityId:kind === 'traspaso' ? '' : $('#fEnt').value, toAccountId:kind === 'traspaso' ? to : ''});
+      categoryId:kind === 'traspaso' && !$('#fCount').checked ? '' : $('#fCat').value, entityId:kind === 'traspaso' ? '' : $('#fEnt').value, toAccountId:kind === 'traspaso' ? to : ''});
+    if (m.categoryId === '__newcat') m.categoryId = '';
+    delete m.excl; delete m.countAsGasto;
+    if (kind === 'traspaso'){ if ($('#fCount').checked) m.countAsGasto = true; }
+    else if (!$('#fCount').checked) m.excl = true;
     if (isNew){ m.id = uid(); S.movements.push(m); }
     let msg = 'Guardado';
     if (!recSel){
@@ -579,7 +604,7 @@ function recForm(r){
     <label id="rNWrap" class="${std ? 'hidden' : ''}">Número de meses<input id="rN" inputmode="numeric" value="${!std ? r.freq : ''}" placeholder="p. ej. 18"></label>
     <label>Fecha del próximo (o primer) cargo<input id="rStart" type="date" value="${r.start}"></label>
     <label>Fecha de fin (opcional)<input id="rEnd" type="date" value="${r.end || ''}"></label>
-    <label class="only-gi">Categoría<select id="rCat">${opts(cats(kind === 'traspaso' ? 'gasto' : kind), r.categoryId, '— Sin categoría —')}</select></label>
+    <label class="only-gi">Categoría<select id="rCat" data-kind="${kind === 'traspaso' ? 'gasto' : kind}">${catOpts(kind === 'traspaso' ? 'gasto' : kind, r.categoryId)}</select></label>
     <label class="only-gi">Proveedor / persona<select id="rEnt">${opts(others(), r.entityId, '— Ninguno —')}</select></label>
     <label class="acc-label">Cuenta<select id="rAcc">${accountOpts(r.accountId, '— Ninguna —')}</select></label>
     <label class="only-tr">Hacia la cuenta<select id="rTo">${accountOpts(r.toAccountId, '— Elige —')}</select></label>
@@ -783,7 +808,8 @@ function entForm(e){
   };
 }
 function categoriesSheet(){
-  let h = `<h2>Categorías</h2>`;
+  const nU = uncategorized().length;
+  let h = `<h2>Categorías</h2>${nU ? `<button class="btn block" data-act="uncat" style="margin-bottom:8px">🏷️ Ver ${nU} movimientos sin categoría</button>` : ''}`;
   for (const k of ['gasto', 'ingreso']){
     h += `<h3 class="sec">${k === 'gasto' ? 'Gastos' : 'Ingresos'}</h3><div class="list">` +
       cats(k).map(c => `<div class="item" data-act="editCat" data-id="${c.id}"><div class="item-main"><div class="item-title">${esc(c.name)}</div></div><span class="chev">›</span></div>`).join('') + `</div>`;
@@ -921,11 +947,11 @@ function restoreSheet(){
 /* ---------- Exportaciones ---------- */
 function csvFor(movs){
   const q = v => { const s = String(v ?? ''); return /[;"\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-  const head = ['Fecha','Tipo','Importe','Concepto','Categoría','Proveedor/Persona','Cuenta','Cuenta destino','Nota','Fijo'];
+  const head = ['Fecha','Tipo','Importe','Concepto','Categoría','Proveedor/Persona','Cuenta','Cuenta destino','Nota','Fijo','Computa'];
   const rows = [...movs].sort((a, b) => a.date.localeCompare(b.date)).map(m => [
     m.date.split('-').reverse().join('/'), KIND_LABEL[m.kind],
     (m.kind === 'gasto' ? '-' : '') + m.amount.toFixed(2).replace('.', ','), m.concept, category(m.categoryId)?.name,
-    entity(m.entityId)?.name, accName(account(m.accountId)), accName(account(m.toAccountId)), m.note, m.recurringId ? 'Sí' : '']);
+    entity(m.entityId)?.name, accName(account(m.accountId)), accName(account(m.toAccountId)), m.note, m.recurringId ? 'Sí' : '', counts(m) ? 'Sí' : 'No']);
   return '﻿' + [head, ...rows].map(r => r.map(q).join(';')).join('\r\n');
 }
 function yearsWithData(){ return [...new Set(S.movements.map(m => m.date.slice(0, 4)))].sort(); }
@@ -999,6 +1025,65 @@ function archiveSheet(){
   };
 }
 
+/* ---------- Asignar categorías ---------- */
+const ckey = c => (typeof conceptKey === 'function' ? conceptKey(c) : String(c || '').toLowerCase());
+function uncatSheet(keepScroll){
+  const list = uncategorized().sort((a, b) => b.date.localeCompare(a.date));
+  const y = keepScroll ? $('#sheetCard').scrollTop : 0;
+  if (!list.length){ openSheet(`<h2>Sin categoría</h2><p class="empty">✅ Todos los movimientos tienen categoría.</p><div class="actions"><button class="btn" data-act="closeSheet">Cerrar</button></div>`); render(); return; }
+  const shown = list.slice(0, 200);
+  openSheet(`<h2>Sin categoría (${list.length})</h2>
+    <p class="help">Elige la categoría de cada movimiento: se guarda al momento y se aplica también a los demás con el mismo concepto. Con <b>⊘</b> lo marcas para que no compute en los totales (transferencias entre tus cuentas, reembolsos…).</p>
+    <div class="list">${shown.map(m => `<div class="item" style="display:block">
+      <div style="display:flex;gap:8px;align-items:flex-start"><div class="item-main"><div class="item-title" style="white-space:normal">${esc(m.concept || KIND_LABEL[m.kind])}</div>
+        <div class="item-sub">${fmtDate(m.date)}${m.accountId ? ' · ' + esc(accName(account(m.accountId))) : ''}${m.excl ? ' · ⊘ no computa' : ''}</div></div>
+        <div class="item-end ${clsOf(m.kind)}">${signOf(m.kind)}${money(m.amount)}</div>
+        ${m.kind !== 'traspaso' ? `<button class="mini ${m.excl ? '' : 'ghost'} ucEx" data-id="${m.id}" title="No computar">⊘</button>` : ''}</div>
+      <select class="imp-cat ucCat" data-id="${m.id}" data-kind="${m.kind === 'ingreso' ? 'ingreso' : 'gasto'}">${catOpts(m.kind === 'ingreso' ? 'ingreso' : 'gasto', '')}</select></div>`).join('')}</div>
+    ${list.length > shown.length ? `<p class="help">Se muestran los 200 más recientes. Al asignar categorías irán apareciendo los demás.</p>` : ''}
+    <div class="actions"><button class="btn" data-act="closeSheet">Cerrar</button></div>`);
+  $('#sheetCard').scrollTop = y;
+  document.querySelectorAll('.ucCat').forEach(sel => sel.addEventListener('change', async () => {
+    if (!sel.value || sel.value === '__newcat') return;
+    const m = S.movements.find(x => x.id === sel.dataset.id); if (!m) return;
+    m.categoryId = sel.value;
+    const k = ckey(m.concept);
+    const same = k ? uncategorized().filter(o => o.kind === m.kind && ckey(o.concept) === k) : [];
+    same.forEach(o => o.categoryId = sel.value);
+    await save();
+    toast(same.length ? `Asignada también a ${same.length} con el mismo concepto` : 'Categoría asignada');
+    uncatSheet(true);
+  }));
+  document.querySelectorAll('.ucEx').forEach(b => b.onclick = async () => {
+    const m = S.movements.find(x => x.id === b.dataset.id); if (!m) return;
+    if (m.excl) delete m.excl; else m.excl = true;
+    await save(); toast(m.excl ? 'No computará en los totales' : 'Vuelve a computar'); uncatSheet(true);
+  });
+}
+function catMonthSheet(catName){
+  if (catName === 'Sin categoría') return uncatSheet();
+  const list = monthMovs(curMonth).filter(m => isGastoCalc(m) && (category(m.categoryId)?.name || 'Sin categoría') === catName).sort((a, b) => b.date.localeCompare(a.date));
+  openSheet(`<h2>${esc(catName)}</h2><p class="muted" style="margin-top:-6px">${monthLabel(curMonth)} · ${money(list.reduce((s, m) => s + m.amount, 0))}</p>
+    <div class="list">${list.map(movRow).join('')}</div><div class="actions"><button class="btn" data-act="closeSheet">Cerrar</button></div>`);
+}
+// Crear una categoría nueva desde cualquier desplegable de categorías
+document.addEventListener('change', async e => {
+  const sel = e.target;
+  if (sel.tagName !== 'SELECT' || sel.value !== '__newcat') return;
+  e.stopImmediatePropagation();
+  const kind = sel.dataset.kind || 'gasto';
+  const name = (prompt(`Nombre de la nueva categoría de ${kind === 'ingreso' ? 'ingresos' : 'gastos'}:`) || '').trim();
+  if (!name){ sel.value = ''; return; }
+  let c = S.categories.find(x => x.kind === kind && x.name.toLowerCase() === name.toLowerCase());
+  if (!c){ c = {id:uid(), name, kind}; S.categories.push(c); await save(); }
+  document.querySelectorAll(`select[data-kind="${kind}"]`).forEach(s => {
+    if (![...s.options].some(o => o.value === c.id)){ const o = new Option(c.name, c.id); s.insertBefore(o, s.querySelector('option[value="__newcat"]')); }
+  });
+  sel.value = c.id;
+  sel.dispatchEvent(new Event('change', {bubbles:true}));
+  toast(`Categoría "${c.name}" creada`);
+}, true);
+
 /* ---------- Acciones (delegación de eventos) ---------- */
 const ACTIONS = {
   pay:d => payForm(d.id, d.date),
@@ -1013,6 +1098,7 @@ const ACTIONS = {
   sortToggle:() => { sortMode = !sortMode; render(); },
   moveBank:async d => { if (moveInList(banks().filter(b => bankAccounts(b.id).length), d.id, +d.dir)){ await save(); render(); } },
   moveAcc:async d => { const a = account(d.id); if (a && moveInList(bankAccounts(a.bankId), d.id, +d.dir)){ await save(); render(); } },
+  uncat:() => uncatSheet(), catMonth:d => catMonthSheet(d.cat),
   pin:pinSheet, backup:backupSheet, restore:restoreSheet, csv:csvSheet, ics:icsExport, shortcut:shortcutSheet, archive:archiveSheet,
   closeSheet
 };

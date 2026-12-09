@@ -343,13 +343,14 @@ function reviewSheet(parsed){
             <div class="item-sub">${fmtDate(it.date)}${it.rec ? ` · 🔁 ${esc(it.rec.rec.name)} (${fmtDate(it.rec.date)})` : ''}${it.possibleDup ? ` · ⚠️ ya apuntado: “${esc(it.possibleDup.concept || '')}” ${fmtDate(it.possibleDup.date)}` : ''}</div></div>
           <div class="item-end ${it.kind === 'gasto' ? 'neg' : 'pos'}">${it.kind === 'gasto' ? '−' : '+'}${money(it.amountAbs)}</div>
         </div>
-        <select class="vCat imp-cat" data-i="${i}">${opts(cats(it.kind), it.cat, '— Sin categoría —')}</select>
+        <select class="vCat imp-cat" data-i="${i}" data-kind="${it.kind}">${catOpts(it.kind, it.cat)}</select>
       </div>`).join('') + `</div>
     <div class="actions"><button class="btn" data-act="closeSheet">Cancelar</button><button class="btn primary" id="vGo">Importar</button></div>`;
   openSheet(h);
   const updBtn = () => { const n = document.querySelectorAll('.vInc:checked').length; $('#vGo').textContent = `Importar ${n}`; };
   document.querySelectorAll('.vInc').forEach(c => c.onchange = () => { items[+c.dataset.i].include = c.checked; updBtn(); });
   document.querySelectorAll('.vCat').forEach(s => s.onchange = () => {
+    if (s.value === '__newcat') return;
     const it = items[+s.dataset.i]; it.cat = s.value;
     // Aplica la misma categoría a los movimientos con el mismo concepto que aún no tengan
     const k = conceptKey(it.concept);
