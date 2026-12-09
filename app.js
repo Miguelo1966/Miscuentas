@@ -4,7 +4,7 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.9.0';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -444,6 +444,7 @@ const VIEWS = {
         ${item('restore', 'Restaurar desde copia')}</div>
       <h3 class="sec">Importar</h3><div class="list menu">
         ${item('importStart', 'Importar extracto bancario', 'Excel o CSV descargado de la banca online')}
+        ${item('transfers', '⇄ Detectar traspasos entre mis cuentas', 'Transferencias que salen de una cuenta tuya y entran en otra')}
         ${item('aiSetup', 'Lectura de tickets (IA)', S.settings.aiKey ? 'Clave de Gemini configurada' : 'Configura tu clave gratuita de Gemini')}</div>
       <h3 class="sec">Exportar y recordatorios</h3><div class="list menu">
         ${item('csv', 'Exportar movimientos a Excel (CSV)')}
@@ -867,7 +868,7 @@ function showLock(){
   el.classList.remove('hidden');
   const tryIt = async () => {
     const {hash} = await hashPin($('#pinIn').value, S.settings.pinSalt);
-    if (hash === S.settings.pinHash){ el.classList.add('hidden'); el.innerHTML = ''; locked = false; render(); }
+    if (hash === S.settings.pinHash){ el.classList.add('hidden'); el.innerHTML = ''; locked = false; render(); setTimeout(maybeNagBackup, 400); }
     else { $('#pinErr').textContent = 'PIN incorrecto'; $('#pinIn').value = ''; }
   };
   $('#pinBtn').onclick = tryIt;
@@ -904,16 +905,22 @@ function offerFile(file, title, text, onDone){
 
 /* ---------- Copias de seguridad ---------- */
 function backupSheet(){
+  const nPh = S.movements.filter(m => m.hasPhoto).length;
   openSheet(`<h2>Copia de seguridad</h2>
     <p class="help">Se genera un archivo con <b>todos tus datos cifrados</b> con la contraseña que elijas. Guárdalo en iCloud Drive (app Archivos). Sin la contraseña no se puede abrir: apúntala en un sitio seguro.</p>
     <label>Contraseña de la copia (mín. 8 caracteres)<input id="bp1" type="password" autocomplete="new-password"></label>
     <label>Repite la contraseña<input id="bp2" type="password" autocomplete="new-password"></label>
+    ${nPh ? `<label class="check"><input type="checkbox" id="bPhotos" ${S.settings.backupPhotos !== false ? 'checked' : ''}><span>Incluir las fotos de los tickets (${nPh} fotos, unos ${Math.max(1, Math.round(nPh * 0.08))} MB)</span></label>` : ''}
     <div class="actions"><button class="btn" data-act="closeSheet">Cancelar</button><button class="btn primary" id="bGo">Generar copia</button></div>`);
   $('#bGo').onclick = async () => {
     const a = $('#bp1').value, b = $('#bp2').value;
     if (a.length < 8) return toast('Mínimo 8 caracteres'); if (a !== b) return toast('Las contraseñas no coinciden');
     $('#bGo').disabled = true; $('#bGo').textContent = 'Cifrando…';
-    const payload = await encryptText(JSON.stringify(S), a);
+    const withPh = !!($('#bPhotos') && $('#bPhotos').checked);
+    S.settings.backupPhotos = withPh;
+    const photos = {};
+    if (withPh) for (const m of S.movements) if (m.hasPhoto){ const p = await kvGet('img:' + m.id); if (p) photos[m.id] = p; }
+    const payload = await encryptText(JSON.stringify({v:2, state:S, photos}), a);
     const file = new File([JSON.stringify(payload)], `MisCuentas-copia-${today()}.json`, {type:'application/json'});
     offerFile(file, 'Copia lista', 'Pulsa el botón y elige <b>Guardar en Archivos</b> → iCloud Drive.', async () => {
       S.settings.lastBackup = new Date().toISOString(); await save(); render();
@@ -935,13 +942,28 @@ function restoreSheet(){
       let data;
       try { data = JSON.parse(await decryptPayload(payload, $('#rPass').value)); }
       catch { throw new Error('Contraseña incorrecta o archivo dañado'); }
-      if (!Array.isArray(data.movements)) throw new Error('Copia no válida');
-      if (!confirm(`La copia contiene ${data.movements.length} movimientos y ${data.recurring.length} fijos. ¿Sustituir los datos actuales?`)) return;
+      const st = data.state || data, photos = data.photos || {};
+      if (!Array.isArray(st.movements)) throw new Error('Copia no válida');
+      const nPh = Object.keys(photos).length;
+      if (!confirm(`La copia contiene ${st.movements.length} movimientos y ${st.recurring.length} fijos${nPh ? ` y ${nPh} fotos de tickets` : ''}. ¿Sustituir los datos actuales?`)) return;
       const keep = {pinHash:S.settings.pinHash, pinSalt:S.settings.pinSalt};
-      S = migrate(data); Object.assign(S.settings, keep);
+      for (const [id, p] of Object.entries(photos)) await kvSet('img:' + id, p);
+      S = migrate(st); Object.assign(S.settings, keep);
       await commit('Copia restaurada');
     } catch (e){ $('#rErr').textContent = e.message; }
   };
+}
+
+// Aviso al abrir la app si hace más de 14 días de la última copia (una vez al día como máximo)
+function maybeNagBackup(){
+  if (!S || (!S.movements.length && !S.recurring.length)) return;
+  const lb = S.settings.lastBackup, d = lb ? daysBetween(lb.slice(0, 10), today()) : null;
+  if (lb && d <= 14) return;
+  if (S.settings.backupNag === today()) return;
+  S.settings.backupNag = today(); save();
+  openSheet(`<h2>💾 Copia de seguridad</h2>
+    <p class="help">${lb ? `Han pasado <b>${d} días</b> desde tu última copia.` : 'Aún no has hecho <b>ninguna copia</b>.'} Tus datos solo están en este iPhone: si se borra la app o cambias de móvil, sin una copia se pierden.</p>
+    <div class="actions"><button class="btn" data-act="closeSheet">Más tarde</button><button class="btn primary" data-act="backup">Hacer copia ahora</button></div>`);
 }
 
 /* ---------- Exportaciones ---------- */
@@ -1136,6 +1158,6 @@ async function init(){
 
   const r = location.hash.slice(1); if (TITLES[r]) route = r;
   render();
-  if (S.settings.pinHash) showLock();
+  if (S.settings.pinHash) showLock(); else setTimeout(maybeNagBackup, 600);
 }
 init();

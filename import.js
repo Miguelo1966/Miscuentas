@@ -179,7 +179,25 @@ function importStart(accId){
     <label>Cuenta de destino<select id="iAcc">${accountOpts(accId || '', '— Elige la cuenta —')}</select></label>
     <label>Archivo (.xlsx, .xls o .csv)<input id="iFile" type="file" accept=".xlsx,.xls,.csv,.txt,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"></label>
     <p id="iErr" class="err"></p>
-    <div class="actions"><button class="btn" data-act="closeSheet">Cancelar</button><button class="btn primary" id="iGo">Continuar</button></div>`);
+    <div class="actions"><button class="btn" data-act="closeSheet">Cancelar</button><button class="btn primary" id="iGo">Continuar</button></div>
+    <h3 class="sec">O desde capturas de pantalla</h3>
+    <p class="help">Haz capturas de la lista de movimientos en la app del banco y elígelas aquí (puedes elegir varias). La IA lee fecha, concepto, importe y saldo.</p>
+    <label>Capturas<input id="iShots" type="file" accept="image/*" multiple></label>
+    <button class="btn block" id="iShotsGo">📷 Leer capturas</button>`);
+  $('#iShotsGo').onclick = async () => {
+    const acc = $('#iAcc').value, files = [...$('#iShots').files].slice(0, 8);
+    if (!acc) return toast('Elige la cuenta');
+    if (!files.length) return toast('Elige al menos una captura');
+    if (!S.settings.aiKey){ toast('Primero configura la clave de Gemini'); return aiSheet(); }
+    const btn = $('#iShotsGo'); btn.disabled = true; btn.textContent = 'Leyendo… (10-30 s)';
+    try {
+      const imgs = await Promise.all(files.map(loadImage));
+      const rows = await readBankShots(imgs.map(i => resizeToJpeg(i, 2200, 0.85)));
+      if (!rows.length) throw new Error('No he encontrado movimientos en las capturas');
+      IMP = {accId:acc, fromShots:true};
+      reviewSheet(rows);
+    } catch (e){ $('#iErr').textContent = e.message; btn.disabled = false; btn.textContent = '📷 Leer capturas'; }
+  };
   $('#iGo').onclick = async () => {
     const acc = $('#iAcc').value, f = $('#iFile').files[0];
     if (!acc) return toast('Elige la cuenta');
@@ -259,9 +277,15 @@ function analyse(parsed){
   const learn = buildLearner();
   // Claves de los movimientos ya importados en esta cuenta (con contador para repetidos del mismo día)
   const existing = {};
-  S.movements.forEach(m => { if (m.importKey && m.accountId === acc) existing[m.importKey] = true; });
+  S.movements.forEach(m => {
+    if (m.importKey && m.accountId === acc) existing[m.importKey] = true;
+    if (m.importKey2 && m.toAccountId === acc) existing[m.importKey2] = true;   // lado de entrada de un traspaso
+    if (m.aliasKeys && (m.accountId === acc || m.toAccountId === acc)) m.aliasKeys.forEach(k => existing[k] = true);
+  });
   const seen = {};
-  const manual = S.movements.filter(m => !m.importKey && (m.accountId === acc || m.toAccountId === acc));
+  // Movimientos ya existentes en la cuenta (apuntes a mano, tickets o importados de otra fuente, p. ej. Excel frente a capturas)
+  const manual = S.movements.filter(m => m.accountId === acc || m.toAccountId === acc);
+  const signedFor = m => m.kind === 'traspaso' ? (m.accountId === acc ? -m.amount : m.amount) : signedOf(m);
   const usedManual = new Set(), usedOcc = new Set();
   const items = [];
   let dup = 0;
@@ -273,7 +297,7 @@ function analyse(parsed){
     const kind = r.amount < 0 ? 'gasto' : 'ingreso';
     const it = {...r, key, kind, amountAbs:Math.abs(r.amount), include:true, possibleDup:null, rec:null};
     // ¿Ya lo apuntaste a mano? (mismo importe y fecha cercana)
-    const md = manual.find(m => !usedManual.has(m.id) && signedOf(m) === r.amount && Math.abs(daysBetween(m.date, r.date)) <= 3);
+    const md = manual.find(m => !usedManual.has(m.id) && Math.abs(signedFor(m) - r.amount) < 0.005 && Math.abs(daysBetween(m.date, r.date)) <= 3);
     if (md){ usedManual.add(md.id); it.possibleDup = md; it.include = false; }
     // ¿Corresponde a un fijo pendiente?
     if (!md){
@@ -340,7 +364,7 @@ function reviewSheet(parsed){
         <div style="display:flex;gap:10px;align-items:flex-start">
           <input type="checkbox" class="vInc" data-i="${i}" ${it.include ? 'checked' : ''} style="width:22px;height:22px;margin-top:2px;flex:none">
           <div class="item-main"><div class="item-title" style="white-space:normal">${esc(it.concept || '(sin concepto)')}</div>
-            <div class="item-sub">${fmtDate(it.date)}${it.rec ? ` · 🔁 ${esc(it.rec.rec.name)} (${fmtDate(it.rec.date)})` : ''}${it.possibleDup ? ` · ⚠️ ya apuntado: “${esc(it.possibleDup.concept || '')}” ${fmtDate(it.possibleDup.date)}` : ''}</div></div>
+            <div class="item-sub">${fmtDate(it.date)}${it.rec ? ` · 🔁 ${esc(it.rec.rec.name)} (${fmtDate(it.rec.date)})` : ''}${it.possibleDup ? ` · ⚠️ ¿ya registrado? “${esc(it.possibleDup.concept || '')}” ${fmtDate(it.possibleDup.date)}` : ''}</div></div>
           <div class="item-end ${it.kind === 'gasto' ? 'neg' : 'pos'}">${it.kind === 'gasto' ? '−' : '+'}${money(it.amountAbs)}</div>
         </div>
         <select class="vCat imp-cat" data-i="${i}" data-kind="${it.kind}">${catOpts(it.kind, it.cat)}</select>
@@ -371,14 +395,21 @@ async function doImport(){
     S.movements.push(m);
   }
   // Posibles duplicados que dejaste sin marcar: se vinculan al apunte manual para no volver a proponerlos
-  res.items.filter(i => !i.include && i.possibleDup).forEach(i => { i.possibleDup.importKey = i.key; });
+  res.items.filter(i => !i.include && i.possibleDup).forEach(i => {
+    const m = i.possibleDup;
+    (m.aliasKeys = m.aliasKeys || []).push(i.key);   // así la próxima importación lo reconoce directamente
+  });
   let msg = `${chosen.length} movimientos importados`;
   if (res.canAdjust && $('#vAdj') && $('#vAdj').checked){
     a.openingBalance = res.last.balance; a.openingDate = res.last.date; a.openingIds = idsOn(a, res.last.date);
     msg += ' · saldo cuadrado';
   }
+  const newIds = new Set(chosen.map(i => i.key));
   IMP = null;
   await commit(msg);
+  // ¿Hay transferencias entre tus cuentas entre lo importado?
+  const pairs = findTransferPairs().filter(p => newIds.has(p.o.importKey) || newIds.has(p.i.importKey));
+  if (pairs.length) setTimeout(() => transferSheet(pairs, true), 400);
 }
 
 ACTIONS.importStart = d => importStart(d.id);
@@ -494,3 +525,98 @@ function detectSheet(){
   };
 }
 ACTIONS.detectFixed = detectSheet;
+
+
+/* =========================================================
+   Importación desde capturas de pantalla de la app del banco
+   ========================================================= */
+async function readBankShots(dataUrls){
+  const t = today();
+  const prompt = `Estas imágenes son capturas de pantalla de la app de un banco español con la lista de movimientos de UNA cuenta (pueden solaparse entre sí).
+Hoy es ${t}. Extrae TODOS los movimientos visibles, sin repetir los que aparezcan en dos capturas, y responde SOLO con JSON según el esquema:
+- date: AAAA-MM-DD. Si pone "Hoy" o "Ayer", calcúlalo. Si falta el año, usa el de hoy, o el anterior si la fecha quedaría en el futuro.
+- concept: el texto del movimiento tal como aparece (comercio, ordenante, etc.).
+- amount: número con signo: NEGATIVO para gastos/cargos y POSITIVO para ingresos/abonos. Punto decimal (−12,50 € → -12.5).
+- balance: saldo después del movimiento, solo si aparece.
+- Ignora movimientos "pendientes" o "retenidos" que aún no se han cargado, cabeceras, publicidad y saldos totales.
+- No inventes nada que no se lea.`;
+  const res = await geminiJSON([{text:prompt}, ...dataUrls.map(d => ({inline_data:{mime_type:'image/jpeg', data:d.split(',')[1]}}))],
+    {type:'OBJECT', properties:{movements:{type:'ARRAY', items:{type:'OBJECT', properties:{date:{type:'STRING'}, concept:{type:'STRING'},
+      amount:{type:'NUMBER'}, balance:{type:'NUMBER'}}, required:['date', 'amount']}}}, required:['movements']});
+  return (res.movements || []).map((m, i) => ({line:i, date:parseDateCell(m.date), amount:Math.round(Number(m.amount) * 100) / 100,
+    concept:String(m.concept || '').replace(/\s+/g, ' ').trim(), balance:typeof m.balance === 'number' ? Math.round(m.balance * 100) / 100 : null}))
+    .filter(r => r.date && r.date <= t && !isNaN(r.amount) && Math.abs(r.amount) >= 0.005);
+}
+
+/* =========================================================
+   Traspasos entre cuentas propias
+   Un gasto en una cuenta tuya y un ingreso del mismo importe
+   en otra cuenta tuya, con fechas cercanas → traspaso.
+   ========================================================= */
+const TRF_RE = /transf|traspaso|\btrf\b|envio|emitida|recibida|ahorro|aportacion/;
+function findTransferPairs(){
+  const own = new Set(S.accounts.map(a => a.id));
+  const outs = S.movements.filter(m => m.kind === 'gasto' && own.has(m.accountId) && !m.recurringId && !m.items).sort((a, b) => a.date.localeCompare(b.date));
+  const ins = S.movements.filter(m => m.kind === 'ingreso' && own.has(m.accountId) && !m.recurringId);
+  const used = new Set(), pairs = [];
+  for (const o of outs){
+    let best = null;
+    for (const i of ins){
+      if (used.has(i.id) || i.accountId === o.accountId || Math.abs(i.amount - o.amount) > 0.005) continue;
+      const dd = Math.abs(daysBetween(o.date, i.date)); if (dd > 3) continue;
+      const kw = TRF_RE.test(nrm(o.concept)) || TRF_RE.test(nrm(i.concept));
+      const sc = (kw ? 10 : 0) - dd;
+      if (!best || sc > best.sc) best = {i, sc, kw};
+    }
+    if (best){ used.add(best.i.id); pairs.push({o, i:best.i, kw:best.kw}); }
+  }
+  return pairs.sort((a, b) => b.o.date.localeCompare(a.o.date));
+}
+function convertPairs(pairs){
+  // Saldos antes, para corregir cualquier desajuste de fechas en el punto de partida
+  const touched = new Set(); pairs.forEach(p => { touched.add(p.o.accountId); touched.add(p.i.accountId); });
+  const before = {}; touched.forEach(id => { const a = account(id); if (a) before[id] = accountBalance(a); });
+  const drop = new Set();
+  for (const {o, i} of pairs){
+    o.kind = 'traspaso'; o.toAccountId = i.accountId; o.categoryId = ''; o.entityId = '';
+    delete o.excl; delete o.countAsGasto;
+    if (i.importKey) o.importKey2 = i.importKey;
+    if (!o.note && i.concept && i.concept !== o.concept) o.note = 'Entrada: ' + i.concept;
+    S.accounts.forEach(a => ['openingIds', 'valueIds'].forEach(f => { if (a[f] && a[f].includes(i.id)) a[f] = a[f].filter(x => x !== i.id).concat(o.id); }));
+    drop.add(i.id);
+  }
+  S.movements = S.movements.filter(m => !drop.has(m.id));
+  touched.forEach(id => {
+    const a = account(id); if (!a || before[id] === undefined) return;
+    const d = Math.round((before[id] - accountBalance(a)) * 100) / 100;
+    if (Math.abs(d) < 0.01) return;
+    if (INVEST.includes(a.type) && a.valueDate) a.value = Math.round((a.value + d) * 100) / 100;
+    else if (!DEBT.includes(a.type)) a.openingBalance = Math.round(((a.openingBalance || 0) + d) * 100) / 100;
+  });
+}
+function transferSheet(pairs, afterImport){
+  pairs = pairs || findTransferPairs();
+  if (!pairs.length){
+    openSheet(`<h2>Traspasos entre tus cuentas</h2><p class="empty">No he encontrado transferencias entre tus cuentas sin convertir.</p><div class="actions"><button class="btn" data-act="closeSheet">Cerrar</button></div>`);
+    return;
+  }
+  openSheet(`<h2>⇄ Traspasos entre tus cuentas</h2>
+    <p class="help">${afterImport ? 'En lo que acabas de importar hay' : 'He encontrado'} movimientos que parecen dinero que pasa de una cuenta tuya a otra: un cargo y un abono del mismo importe en fechas cercanas. Si los conviertes en <b>traspasos</b> dejarán de contar como gasto e ingreso. Los saldos no cambian.</p>
+    <p class="help" style="font-size:13px">Marcados: los que tienen palabras como "transferencia" o "traspaso". Revisa los demás: pueden ser coincidencias de importe.</p>
+    <div class="list">${pairs.map((p, n) => `<label class="item" style="cursor:pointer;align-items:flex-start">
+      <input type="checkbox" class="tpInc" data-n="${n}" ${p.kw ? 'checked' : ''} style="width:22px;height:22px;flex:none;margin-top:2px">
+      <div class="item-main"><div class="item-title" style="white-space:normal">${esc(accName(account(p.o.accountId)))} → ${esc(accName(account(p.i.accountId)))}</div>
+        <div class="item-sub" style="white-space:normal">${fmtDate(p.o.date)}: ${esc(p.o.concept || '')}</div>
+        <div class="item-sub" style="white-space:normal">${fmtDate(p.i.date)}: ${esc(p.i.concept || '')}</div></div>
+      <div class="item-end"><b>${money(p.o.amount)}</b></div></label>`).join('')}</div>
+    <div class="actions"><button class="btn" data-act="closeSheet">Ahora no</button><button class="btn primary" id="tpGo">Convertir</button></div>`);
+  const upd = () => { $('#tpGo').textContent = `Convertir ${document.querySelectorAll('.tpInc:checked').length}`; };
+  document.querySelectorAll('.tpInc').forEach(c => c.onchange = upd); upd();
+  $('#tpGo').onclick = async () => {
+    const sel = [...document.querySelectorAll('.tpInc:checked')].map(c => pairs[+c.dataset.n]);
+    if (!sel.length) return toast('No has marcado ninguno');
+    convertPairs(sel);
+    await commit(`${sel.length} traspasos creados`);
+  };
+}
+ACTIONS.transfers = () => transferSheet();
