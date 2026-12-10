@@ -408,8 +408,13 @@ async function doImport(){
   IMP = null;
   await commit(msg);
   // ¿Hay transferencias entre tus cuentas entre lo importado?
-  const pairs = findTransferPairs().filter(p => newIds.has(p.o.importKey) || newIds.has(p.i.importKey));
-  if (pairs.length) setTimeout(() => transferSheet(pairs, true), 400);
+  const pairsCheck = () => {
+    const pairs = findTransferPairs().filter(p => newIds.has(p.o.importKey) || newIds.has(p.i.importKey));
+    if (pairs.length) setTimeout(() => transferSheet(pairs, true), 400);
+  };
+  // Primero los cargos de liquidación de tarjeta; después, los traspasos entre cuentas
+  const sets = findSettlements().filter(x => newIds.has(x.m.importKey));
+  if (sets.length) setTimeout(() => settlementSheet(sets, pairsCheck), 400); else pairsCheck();
 }
 
 ACTIONS.importStart = d => importStart(d.id);
@@ -620,3 +625,57 @@ function transferSheet(pairs, afterImport){
   };
 }
 ACTIONS.transfers = () => transferSheet();
+
+
+/* =========================================================
+   Liquidaciones de tarjeta de crédito
+   El cargo mensual en la cuenta corriente ("Liquidación De las
+   tarjetas", "PAGO RECIBO"…) paga la deuda de la tarjeta: es un
+   traspaso, no un gasto. Los gastos reales son las compras
+   apuntadas en la cuenta de la tarjeta.
+   ========================================================= */
+function findSettlements(){
+  const out = [];
+  for (const card of S.accounts.filter(a => a.type === 'tarjeta' && a.payFrom && a.settleText)){
+    const key = nrm(card.settleText);
+    S.movements.filter(m => m.kind === 'gasto' && m.accountId === card.payFrom && nrm(m.concept).includes(key))
+      .forEach(m => out.push({m, card}));
+  }
+  return out.sort((a, b) => b.m.date.localeCompare(a.m.date));
+}
+function settlementSheet(list, onDone){
+  list = list || findSettlements();
+  const cards = S.accounts.filter(a => a.type === 'tarjeta');
+  if (!list.length){
+    const missing = cards.filter(c => !c.payFrom || !c.settleText);
+    openSheet(`<h2>💳 Liquidaciones de tarjeta</h2>
+      <p class="empty">${!cards.length ? 'No tienes ninguna cuenta de tipo <b>Tarjeta de crédito</b>. Créala en la pestaña Cuentas.'
+        : missing.length ? `Completa en la tarjeta <b>${esc(missing.map(c => c.name).join(', '))}</b> desde qué cuenta se paga y el texto del cargo (Cuentas → tarjeta → Editar cuenta).`
+        : 'No hay cargos de liquidación pendientes de convertir.'}</p>
+      <div class="actions"><button class="btn" data-act="closeSheet">Cerrar</button></div>`);
+    return;
+  }
+  openSheet(`<h2>💳 Liquidaciones de tarjeta</h2>
+    <p class="help">Estos cargos pagan la tarjeta de crédito. Si los conviertes en <b>traspaso</b> a la cuenta de la tarjeta, dejarán de contar como gasto: el gasto real son las compras que apuntas en la tarjeta. Los saldos de tus cuentas no cambian.</p>
+    <p class="help" style="font-size:13px">Revisa que sean de verdad el pago de la tarjeta (un texto como "PAGO RECIBO" también puede aparecer en otros recibos).</p>
+    <div class="list">${list.map((x, n) => `<label class="item" style="cursor:pointer;align-items:flex-start">
+      <input type="checkbox" class="stInc" data-n="${n}" checked style="width:22px;height:22px;flex:none;margin-top:2px">
+      <div class="item-main"><div class="item-title" style="white-space:normal">${esc(x.m.concept)}</div>
+        <div class="item-sub" style="white-space:normal">${fmtDate(x.m.date)} · ${esc(accName(account(x.m.accountId)))} → ${esc(accName(x.card))}${x.m.recurringId ? ' · 🔁 era un fijo' : ''}</div></div>
+      <div class="item-end"><b>${money(x.m.amount)}</b></div></label>`).join('')}</div>
+    <div class="actions"><button class="btn" id="stSkip">Ahora no</button><button class="btn primary" id="stGo">Convertir</button></div>`);
+  const upd = () => { $('#stGo').textContent = `Convertir ${document.querySelectorAll('.stInc:checked').length}`; };
+  document.querySelectorAll('.stInc').forEach(c => c.onchange = upd); upd();
+  $('#stSkip').onclick = () => { closeSheet(); if (onDone) onDone(); };
+  $('#stGo').onclick = async () => {
+    const sel = [...document.querySelectorAll('.stInc:checked')].map(c => list[+c.dataset.n]);
+    if (!sel.length) return toast('No has marcado ninguno');
+    for (const {m, card} of sel){
+      m.kind = 'traspaso'; m.toAccountId = card.id; m.categoryId = ''; m.entityId = '';
+      delete m.excl; delete m.countAsGasto; delete m.recurringId; delete m.dueDate;
+    }
+    await commit(`${sel.length} liquidaciones convertidas en traspaso`);
+    if (onDone) onDone();
+  };
+}
+ACTIONS.settlements = () => settlementSheet();

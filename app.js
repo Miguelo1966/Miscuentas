@@ -4,7 +4,7 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.9.0';
+const APP_VERSION = '1.10.0';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -445,6 +445,7 @@ const VIEWS = {
       <h3 class="sec">Importar</h3><div class="list menu">
         ${item('importStart', 'Importar extracto bancario', 'Excel o CSV descargado de la banca online')}
         ${item('transfers', '⇄ Detectar traspasos entre mis cuentas', 'Transferencias que salen de una cuenta tuya y entran en otra')}
+        ${item('settlements', '💳 Liquidaciones de tarjeta', 'Convertir el cargo mensual de la tarjeta en traspaso')}
         ${item('aiSetup', 'Lectura de tickets (IA)', S.settings.aiKey ? 'Clave de Gemini configurada' : 'Configura tu clave gratuita de Gemini')}</div>
       <h3 class="sec">Exportar y recordatorios</h3><div class="list menu">
         ${item('csv', 'Exportar movimientos a Excel (CSV)')}
@@ -678,11 +679,16 @@ function accForm(a, presetBank){
     <div class="f-debt"><label>Capital pendiente (€)<input id="aDebt" inputmode="decimal" value="${a.debt != null ? numES(a.debt) : ''}"></label>
       <label>Fecha (p. ej. del recibo anual)<input id="aDebtDate" type="date" value="${a.debtDate || today()}"></label>
       <p class="help">La cuota mensual se da de alta como gasto fijo, cargado en tu cuenta corriente.</p></div>
+    <div class="f-card"><h3 class="sec">Pago de la tarjeta</h3>
+      <label>Se paga desde la cuenta<select id="aPayFrom">${accountOpts(a.payFrom || '', '— Elige —')}</select></label>
+      <label>Texto del cargo en el extracto de esa cuenta<input id="aSettle" value="${esc(a.settleText || '')}" placeholder="p. ej. Liquidación De las tarjetas · PAGO RECIBO"></label>
+      <p class="help">Las compras con la tarjeta se apuntan en esta cuenta. El cargo mensual en la cuenta corriente se convierte en <b>traspaso</b> (paga la deuda de la tarjeta) para que no cuente dos veces como gasto.</p></div>
     <label class="check"><input type="checkbox" id="aActive" ${a.active ? 'checked' : ''}> Activa</label>
     <div class="actions">${!isNew ? '<button class="btn danger" id="aDel">Eliminar</button>' : ''}<button class="btn" id="aCancel">Cancelar</button><button class="btn primary" id="aSave">Guardar</button></div>`);
   const upd = () => { const f = field($('#aType').value);
     document.querySelectorAll('.f-cash,.f-inv,.f-debt').forEach(x => x.classList.toggle('hidden', !x.classList.contains('f-' + f)));
-    $('.lbl-cash').classList.toggle('hidden', f !== 'cash'); $('.lbl-inv').classList.toggle('hidden', f !== 'inv'); };
+    $('.lbl-cash').classList.toggle('hidden', f !== 'cash'); $('.lbl-inv').classList.toggle('hidden', f !== 'inv');
+    $('.f-card').classList.toggle('hidden', $('#aType').value !== 'tarjeta'); };
   upd(); $('#aType').onchange = upd;
   $('#aCancel').onclick = () => isNew ? closeSheet() : accDetail(a.id);
   $('#aSave').onclick = async () => {
@@ -690,6 +696,10 @@ function accForm(a, presetBank){
     const last4 = $('#aLast4').value.trim(); if (last4 && !/^\d{4}$/.test(last4)) return toast('Los últimos dígitos deben ser 4 cifras');
     const type = $('#aType').value, f = field(type);
     const upd = {bankId:$('#aBank').value, type, name, last4, active:$('#aActive').checked};
+    if (type === 'tarjeta'){
+      upd.payFrom = $('#aPayFrom').value; upd.settleText = $('#aSettle').value.trim();
+      if (upd.payFrom && upd.payFrom === a.id) return toast('La cuenta de pago no puede ser la propia tarjeta');
+    }
     if (f !== 'debt'){
       const ob = parseAmount($('#aOpen').value); if (ob === null) return toast('Saldo no válido');
       upd.openingBalance = ob; upd.openingDate = $('#aOpenDate').value;
