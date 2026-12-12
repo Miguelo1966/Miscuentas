@@ -280,11 +280,12 @@ function analyse(parsed){
   S.movements.forEach(m => {
     if (m.importKey && m.accountId === acc) existing[m.importKey] = true;
     if (m.importKey2 && m.toAccountId === acc) existing[m.importKey2] = true;   // lado de entrada de un traspaso
-    if (m.aliasKeys && (m.accountId === acc || m.toAccountId === acc)) m.aliasKeys.forEach(k => existing[k] = true);
+    if (m.aliasKeys && (m.accountId === acc || m.toAccountId === acc || (cardOf(m.accountId)?.payFrom === acc))) m.aliasKeys.forEach(k => existing[k] = true);
   });
   const seen = {};
   // Movimientos ya existentes en la cuenta (apuntes a mano, tickets o importados de otra fuente, p. ej. Excel frente a capturas)
-  const manual = S.movements.filter(m => m.accountId === acc || m.toAccountId === acc);
+  const viaCard = m => { const c = cardOf(m.accountId); return !!(c && c.payFrom === acc); };   // compras de tarjetas de débito de esta cuenta
+  const manual = S.movements.filter(m => m.accountId === acc || m.toAccountId === acc || viaCard(m));
   const signedFor = m => m.kind === 'traspaso' ? (m.accountId === acc ? -m.amount : m.amount) : signedOf(m);
   const usedManual = new Set(), usedOcc = new Set();
   const items = [];
@@ -636,7 +637,7 @@ ACTIONS.transfers = () => transferSheet();
    ========================================================= */
 function findSettlements(){
   const out = [];
-  for (const card of S.accounts.filter(a => a.type === 'tarjeta' && a.payFrom && a.settleText)){
+  for (const card of S.accounts.filter(a => a.type === 'tarjeta' && a.payFrom && a.settleText && !isImmediateCard(a))){
     const key = nrm(card.settleText);
     S.movements.filter(m => m.kind === 'gasto' && m.accountId === card.payFrom && nrm(m.concept).includes(key))
       .forEach(m => out.push({m, card}));

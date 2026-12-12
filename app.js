@@ -4,7 +4,7 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.10.0';
+const APP_VERSION = '1.11.0';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -180,19 +180,50 @@ function accountOpts(sel, empty){
 // el saldo (ids) se consideran incluidos en él; los que se registren después sí suman.
 const touches = (m, a) => m.accountId === a.id || m.toAccountId === a.id;
 const idsOn = (a, date) => S.movements.filter(m => m.date === date && touches(m, a)).map(m => m.id);
+// Tarjetas que cargan cada compra en la cuenta corriente (al momento o al día siguiente)
+const isImmediateCard = a => !!(a && a.type === 'tarjeta' && a.payFrom && (a.chargeMode === 'inmediato' || a.chargeMode === 'siguiente'));
+const cardOf = id => { const a = account(id); return isImmediateCard(a) ? a : null; };
+// Cuenta y fecha en que el movimiento afecta realmente al saldo
+function effective(accId, date){
+  const c = cardOf(accId);
+  if (!c) return [accId, date];
+  return [c.payFrom, c.chargeMode === 'siguiente' ? addDays(date, 1) : date];
+}
 function flowsFrom(a, date, ids){
   let s = 0;
   for (const m of S.movements){
-    if (date){ if (m.date < date) continue; if (m.date === date && ids && ids.includes(m.id)) continue; }
-    if (m.kind === 'traspaso'){ if (m.accountId === a.id) s -= m.amount; if (m.toAccountId === a.id) s += m.amount; }
-    else if (m.accountId === a.id) s += m.kind === 'ingreso' ? m.amount : -m.amount;
+    const [acc, d] = effective(m.accountId, m.date);
+    const [to, dt] = m.kind === 'traspaso' ? effective(m.toAccountId, m.date) : ['', ''];
+    if (acc !== a.id && to !== a.id) continue;
+    const md = acc === a.id ? d : dt;
+    if (date){ if (md < date) continue; if (md === date && ids && ids.includes(m.id)) continue; }
+    if (m.kind === 'traspaso'){ if (acc === a.id) s -= m.amount; if (to === a.id) s += m.amount; }
+    else if (acc === a.id) s += m.kind === 'ingreso' ? m.amount : -m.amount;
   }
   return Math.round(s * 100) / 100;
+}
+const nrmA = s => String(s ?? '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+// Movimientos de una tarjeta en un mes: los apuntados en la tarjeta y, en tarjetas de débito,
+// los de la cuenta de cargo cuyo concepto contiene el texto de las compras con tarjeta
+function cardMonthMovs(c, ym){
+  const key = isImmediateCard(c) && c.cardText ? nrmA(c.cardText) : '';
+  return S.movements.filter(m => m.date.startsWith(ym) && m.kind !== 'traspaso' &&
+    (m.accountId === c.id || (key && m.accountId === c.payFrom && nrmA(m.concept).includes(key))));
+}
+const cardSpent = (c, ym) => Math.round(cardMonthMovs(c, ym).reduce((s, m) => s + (isGastoCalc(m) ? m.amount : isIngresoCalc(m) ? -m.amount : 0), 0) * 100) / 100;
+function nextCardCharge(c){
+  const t = today();
+  const dayIn = ym => { const [y, mo] = ym.split('-').map(Number); const last = new Date(y, mo, 0).getDate();
+    return `${ym}-${pad(c.chargeDay === 'fin' || !c.chargeDay ? last : Math.min(+c.chargeDay, last))}`; };
+  let d = dayIn(t.slice(0, 7));
+  if (d < t) d = dayIn(shiftMonth(t.slice(0, 7), 1));
+  return d;
 }
 const accountFlows = a => flowsFrom(a, a.openingDate, a.openingIds);
 // Saldo que cuenta para el patrimonio (negativo = deuda)
 function accountBalance(a){
   if (DEBT.includes(a.type)) return -(a.debt || 0);
+  if (isImmediateCard(a)) return 0;   // sus compras ya restan en la cuenta de cargo
   if (INVEST.includes(a.type) && a.value != null && a.valueDate) return Math.round((a.value + flowsFrom(a, a.valueDate, a.valueIds)) * 100) / 100;
   return Math.round(((a.openingBalance || 0) + accountFlows(a)) * 100) / 100;
 }
@@ -353,12 +384,18 @@ const VIEWS = {
     const t = today(), end = addDays(t, 30);
     const list = agenda(t, end).filter(o => !o.skipped);
     const pend = list.filter(o => !o.paid);
-    const g = occAmount(pend.filter(o => o.r.kind === 'gasto')), i = occAmount(pend.filter(o => o.r.kind === 'ingreso'));
+    // Cargos previstos de tarjetas de crédito (lo pendiente de cargar)
+    const cardCharges = S.accounts.filter(a => a.active && a.type === 'tarjeta' && a.payFrom && !isImmediateCard(a))
+      .map(a => ({a, date:nextCardCharge(a), amount:Math.max(0, -accountBalance(a))})).filter(c => c.date <= end && c.amount >= 0.01);
+    const g = occAmount(pend.filter(o => o.r.kind === 'gasto')) + cardCharges.reduce((s, c) => s + c.amount, 0), i = occAmount(pend.filter(o => o.r.kind === 'ingreso'));
     let h = `<div class="cards"><div class="card stat"><span>Pagos previstos</span><b class="neg">${money(g)}</b></div>
              <div class="card stat"><span>Cobros previstos</span><b class="pos">${money(i)}</b></div></div>`;
     h += `<p class="muted" style="margin:0 4px 8px;font-size:14px">Del ${fmtDate(t)} al ${fmtDate(end)} · ${pend.length} pendientes</p>`;
     const od = overdue();
     if (od.length) h += `<h3 class="sec">Vencidos sin registrar (${od.length})</h3><div class="list">${od.map(occRow).join('')}</div>`;
+    if (cardCharges.length) h += `<h3 class="sec">💳 Cargos de tarjeta previstos</h3><div class="list">${cardCharges.map(c => `<div class="item" data-act="accDetail" data-id="${c.a.id}">
+      <div class="item-main"><div class="item-title">${esc(c.a.name)}</div><div class="item-sub">${fmtDate(c.date)} · en ${esc(account(c.a.payFrom)?.name || '')} · estimado (lo acumulado hasta hoy)</div></div>
+      <div class="item-end neg">≈ −${money(c.amount)}</div></div>`).join('')}</div>`;
     if (!list.length) return h + `<p class="empty">No hay pagos ni cobros fijos en los próximos 30 días.<br>Añádelos en la pestaña Fijos.</p>`;
     let cur = '';
     for (const o of list){
@@ -457,7 +494,19 @@ const VIEWS = {
   }
 };
 
+function cardModeText(a){
+  if (isImmediateCard(a)) return `${a.chargeMode === 'siguiente' ? 'cargo al día siguiente' : 'cargo al momento'} en ${esc(account(a.payFrom)?.name || '?')}`;
+  return a.payFrom ? `cargo ${a.chargeDay && a.chargeDay !== 'fin' ? 'el día ' + a.chargeDay : 'a fin de mes'} en ${esc(account(a.payFrom)?.name || '?')}` : 'configura el cargo';
+}
 function accRow(a){
+  if (a.type === 'tarjeta'){
+    const ym = today().slice(0, 7), spent = cardSpent(a, ym);
+    let sub = `Tarjeta${a.last4 ? ' ••' + esc(a.last4) : ''} · ${cardModeText(a)}`;
+    if (!isImmediateCard(a)){ const debt = -accountBalance(a); if (Math.abs(debt) >= 0.01) sub += ` · pendiente de cargar ${money(debt)}`; }
+    if (!a.active) sub += ' · inactiva';
+    return `<div class="item ${a.active ? '' : 'off'}" data-act="accDetail" data-id="${a.id}"><div class="item-main"><div class="item-title">${esc(a.name)}</div>
+      <div class="item-sub">${sub}</div></div><div class="item-end"><b class="neg">${money(spent)}</b><div class="small">gastado en ${MESES[+ym.slice(5) - 1]}</div></div></div>`;
+  }
   const bal = accountBalance(a);
   let sub = ACC_TYPES[a.type] + (a.last4 ? ' · ••' + esc(a.last4) : '');
   if (INVEST.includes(a.type)){
@@ -679,16 +728,27 @@ function accForm(a, presetBank){
     <div class="f-debt"><label>Capital pendiente (€)<input id="aDebt" inputmode="decimal" value="${a.debt != null ? numES(a.debt) : ''}"></label>
       <label>Fecha (p. ej. del recibo anual)<input id="aDebtDate" type="date" value="${a.debtDate || today()}"></label>
       <p class="help">La cuota mensual se da de alta como gasto fijo, cargado en tu cuenta corriente.</p></div>
-    <div class="f-card"><h3 class="sec">Pago de la tarjeta</h3>
-      <label>Se paga desde la cuenta<select id="aPayFrom">${accountOpts(a.payFrom || '', '— Elige —')}</select></label>
-      <label>Texto del cargo en el extracto de esa cuenta<input id="aSettle" value="${esc(a.settleText || '')}" placeholder="p. ej. Liquidación De las tarjetas · PAGO RECIBO"></label>
-      <p class="help">Las compras con la tarjeta se apuntan en esta cuenta. El cargo mensual en la cuenta corriente se convierte en <b>traspaso</b> (paga la deuda de la tarjeta) para que no cuente dos veces como gasto.</p></div>
+    <div class="f-card"><h3 class="sec">Cargo de la tarjeta</h3>
+      <label>¿Cuándo pasa el banco las compras a la cuenta?<select id="aMode">
+        <option value="inmediato" ${a.chargeMode === 'inmediato' ? 'selected' : ''}>Al momento (débito)</option>
+        <option value="siguiente" ${a.chargeMode === 'siguiente' ? 'selected' : ''}>Al día siguiente (débito)</option>
+        <option value="mensual" ${!a.chargeMode || a.chargeMode === 'mensual' ? 'selected' : ''}>Una vez al mes (crédito)</option></select></label>
+      <label>Cuenta donde se carga<select id="aPayFrom">${accountOpts(a.payFrom || '', '— Elige —').replace(new RegExp(`<option value="${a.id}"[^>]*>[^<]*</option>`), '')}</select></label>
+      <div class="m-mensual"><label>Día del cargo mensual<select id="aDay"><option value="fin">Fin de mes</option>${Array.from({length:28}, (_, i) => `<option value="${i + 1}" ${String(a.chargeDay) === String(i + 1) ? 'selected' : ''}>Día ${i + 1}</option>`).join('')}</select></label>
+        <label>Texto del cargo mensual en el extracto<input id="aSettle" value="${esc(a.settleText || '')}" placeholder="p. ej. Liquidación De las tarjetas · PAGO RECIBO"></label>
+        <p class="help">Las compras se apuntan en la tarjeta y se acumulan durante el mes. El cargo mensual en la cuenta se convierte en <b>traspaso</b> para no contar el gasto dos veces.</p></div>
+      <div class="m-inm"><label>Texto de las compras con tarjeta en el extracto (opcional)<input id="aCardText" value="${esc(a.cardText || '')}" placeholder="p. ej. COMPRA TARJ · ${esc(a.last4 || '1234')}"></label>
+        <p class="help">Cada compra sale de la cuenta de cargo. Las que apuntes en la tarjeta (tickets) restan directamente de esa cuenta y, al importar su extracto, no se duplican. Con el texto, la tarjeta también suma como suyas las compras importadas de la cuenta.</p></div></div>
     <label class="check"><input type="checkbox" id="aActive" ${a.active ? 'checked' : ''}> Activa</label>
     <div class="actions">${!isNew ? '<button class="btn danger" id="aDel">Eliminar</button>' : ''}<button class="btn" id="aCancel">Cancelar</button><button class="btn primary" id="aSave">Guardar</button></div>`);
   const upd = () => { const f = field($('#aType').value);
     document.querySelectorAll('.f-cash,.f-inv,.f-debt').forEach(x => x.classList.toggle('hidden', !x.classList.contains('f-' + f)));
     $('.lbl-cash').classList.toggle('hidden', f !== 'cash'); $('.lbl-inv').classList.toggle('hidden', f !== 'inv');
-    $('.f-card').classList.toggle('hidden', $('#aType').value !== 'tarjeta'); };
+    $('.f-card').classList.toggle('hidden', $('#aType').value !== 'tarjeta');
+    const mens = $('#aMode').value === 'mensual';
+    $('.m-mensual').classList.toggle('hidden', !mens); $('.m-inm').classList.toggle('hidden', mens);
+    $('.f-cash').classList.toggle('hidden', f === 'debt' || ($('#aType').value === 'tarjeta' && !mens)); };
+  $('#aMode').onchange = () => upd();
   upd(); $('#aType').onchange = upd;
   $('#aCancel').onclick = () => isNew ? closeSheet() : accDetail(a.id);
   $('#aSave').onclick = async () => {
@@ -698,6 +758,8 @@ function accForm(a, presetBank){
     const upd = {bankId:$('#aBank').value, type, name, last4, active:$('#aActive').checked};
     if (type === 'tarjeta'){
       upd.payFrom = $('#aPayFrom').value; upd.settleText = $('#aSettle').value.trim();
+      upd.chargeMode = $('#aMode').value; upd.chargeDay = $('#aDay').value; upd.cardText = $('#aCardText').value.trim();
+      if (upd.chargeMode !== 'mensual' && !upd.payFrom) return toast('Indica la cuenta donde se carga la tarjeta');
       if (upd.payFrom && upd.payFrom === a.id) return toast('La cuenta de pago no puede ser la propia tarjeta');
     }
     if (f !== 'debt'){
@@ -728,11 +790,28 @@ function accForm(a, presetBank){
     await commit('Eliminada');
   };
 }
+function cardDetail(a){
+  const ym = today().slice(0, 7), prevYm = shiftMonth(ym, -1);
+  const movs = cardMonthMovs(a, ym).concat(cardMonthMovs(a, prevYm)).sort((x, y) => y.date.localeCompare(x.date));
+  const imm = isImmediateCard(a), debt = imm ? 0 : -accountBalance(a);
+  let h = `<h2>${esc(accName(a))}</h2><p class="muted" style="margin-top:-6px">Tarjeta · ${cardModeText(a)}</p>
+    <div class="card"><div class="row"><span>Gastado en ${monthLabel(ym)}</span><b class="neg">${money(cardSpent(a, ym))}</b></div>
+    <div class="row sub"><span>Gastado en ${monthLabel(prevYm)}</span><span>${money(cardSpent(a, prevYm))}</span></div>`;
+  if (!imm && a.payFrom) h += `<div class="row sub"><span>Pendiente de cargar</span><span>${money(debt)}</span></div><div class="row sub"><span>Próximo cargo</span><span>${fmtDate(nextCardCharge(a))}</span></div>`;
+  h += `</div>`;
+  if (!a.payFrom) h += `<p class="help">⚠️ Indica en <b>Editar cuenta</b> cómo y en qué cuenta carga el banco esta tarjeta.</p>`;
+  if (!imm) h += `<button class="btn block" data-act="accAdjust" data-id="${a.id}">Ajustar lo pendiente de cargar</button>`;
+  h += `<button class="btn block" data-act="importStart" data-id="${imm ? a.payFrom || a.id : a.id}">📥 Importar extracto${imm ? ' de la cuenta de cargo' : ' de la tarjeta'}</button>`;
+  h += `<h3 class="sec">Compras de este mes y el anterior</h3>` + (movs.length ? `<div class="list">${movs.map(movRow).join('')}</div>` : `<p class="empty">Sin compras registradas.</p>`);
+  h += `<div class="actions"><button class="btn" data-act="closeSheet">Cerrar</button><button class="btn" data-act="accEdit" data-id="${a.id}">Editar cuenta</button></div>`;
+  openSheet(h);
+}
 function accDetail(id){
   const a = account(id); if (!a) return;
+  if (a.type === 'tarjeta') return cardDetail(a);
   const bal = accountBalance(a);
   const isInv = INVEST.includes(a.type), isDebt = DEBT.includes(a.type);
-  const movs = S.movements.filter(m => m.accountId === id || m.toAccountId === id).sort((x, y) => y.date.localeCompare(x.date)).slice(0, 30);
+  const movs = S.movements.filter(m => m.accountId === id || m.toAccountId === id || cardOf(m.accountId)?.payFrom === id).sort((x, y) => y.date.localeCompare(x.date)).slice(0, 30);
   let h = `<h2>${esc(accName(a))}</h2><p class="muted" style="margin-top:-6px">${ACC_TYPES[a.type]}</p>
     <div class="card"><div class="row"><span>${isDebt ? 'Capital pendiente' : isInv ? 'Valor' : 'Saldo'}</span><b class="${bal < 0 ? 'neg' : ''}">${money(isDebt ? -bal : bal)}</b></div>`;
   if (isInv){ const c = contributed(a); h += `<div class="row sub"><span>Total aportado</span><span>${money(c)}</span></div>`;
@@ -745,7 +824,7 @@ function accDetail(id){
       const out = m.kind === 'gasto' || (m.kind === 'traspaso' && m.accountId === id);
       const other = m.kind === 'traspaso' ? (out ? '→ ' : '← ') + accName(account(out ? m.toAccountId : m.accountId)) : '';
       return `<div class="item" data-act="editMov" data-id="${m.id}"><div class="item-main"><div class="item-title">${esc(m.concept || KIND_LABEL[m.kind])}</div>
-        <div class="item-sub">${fmtDate(m.date)}${other ? ' · ' + esc(other) : ''}</div></div><div class="item-end ${out ? 'neg' : 'pos'}">${out ? '−' : '+'}${money(m.amount)}</div></div>`; }).join('')}</div>` : `<p class="empty">Sin movimientos.</p>`);
+        <div class="item-sub">${fmtDate(m.date)}${other ? ' · ' + esc(other) : ''}${m.accountId !== id && m.toAccountId !== id ? ' · 💳 ' + esc(account(m.accountId)?.name || '') : ''}</div></div><div class="item-end ${out ? 'neg' : 'pos'}">${out ? '−' : '+'}${money(m.amount)}</div></div>`; }).join('')}</div>` : `<p class="empty">Sin movimientos.</p>`);
   h += `<div class="actions"><button class="btn" data-act="closeSheet">Cerrar</button><button class="btn" data-act="accEdit" data-id="${a.id}">Editar cuenta</button></div>`;
   openSheet(h);
 }
