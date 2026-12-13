@@ -4,7 +4,10 @@
    App personal de ingresos y gastos. Todos los datos se
    guardan SOLO en este dispositivo (IndexedDB).
    ========================================================= */
-const APP_VERSION = '1.11.0';
+const APP_VERSION = '1.12.0';
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
+const DEVICE = IS_IOS ? 'iPhone' : 'móvil';
 
 /* ---------- Utilidades ---------- */
 const $ = s => document.querySelector(s);
@@ -486,11 +489,12 @@ const VIEWS = {
         ${item('aiSetup', 'Lectura de tickets (IA)', S.settings.aiKey ? 'Clave de Gemini configurada' : 'Configura tu clave gratuita de Gemini')}</div>
       <h3 class="sec">Exportar y recordatorios</h3><div class="list menu">
         ${item('csv', 'Exportar movimientos a Excel (CSV)')}
-        ${item('ics', 'Añadir fijos al Calendario del iPhone', 'Avisos del sistema el día antes de cada pago')}
-        ${item('shortcut', 'Resumen diario automático', 'Abrir el resumen de 30 días cada mañana con Atajos')}</div>
+        ${item('ics', `Añadir fijos al Calendario del ${DEVICE}`, 'Avisos del sistema el día antes de cada pago')}
+        ${IS_IOS ? item('shortcut', 'Resumen diario automático', 'Abrir el resumen de 30 días cada mañana con Atajos') : ''}</div>
+      ${installPrompt ? `<h3 class="sec">App</h3><div class="list menu">${item('install', '📲 Instalar la app en el móvil', 'Icono en la pantalla de inicio y pantalla completa')}</div>` : ''}
       <h3 class="sec">Espacio</h3><div class="list menu">
         ${item('archive', 'Archivar y borrar un año', `${S.movements.length} movimientos guardados`)}</div>
-      <p class="muted" style="text-align:center;font-size:13px;margin-top:24px">Mis Cuentas v${APP_VERSION} · Datos guardados solo en este dispositivo</p>`;
+      <p class="muted" style="text-align:center;font-size:13px;margin-top:24px">Mis Cuentas v${APP_VERSION}${newVersion ? ` · <b class="neg">hay una versión nueva (v${esc(newVersion)})</b>` : ''} · Datos guardados solo en este dispositivo</p>`;
   }
 };
 
@@ -530,8 +534,26 @@ function movListHtml(){
 }
 
 /* ---------- Hoja inferior / avisos ---------- */
-function openSheet(html){ $('#sheetCard').innerHTML = html; $('#sheet').classList.remove('hidden'); $('#sheetCard').scrollTop = 0; }
-function closeSheet(){ $('#sheet').classList.add('hidden'); $('#sheetCard').innerHTML = ''; }
+// Las ventanas usan el historial para que el botón "atrás" de Android las cierre en lugar de salir de la app
+let sheetHist = false, pendingBack = false, reopenOnPop = false;
+function hideSheet(){ $('#sheet').classList.add('hidden'); $('#sheetCard').innerHTML = ''; }
+function openSheet(html){
+  $('#sheetCard').innerHTML = html; $('#sheet').classList.remove('hidden'); $('#sheetCard').scrollTop = 0;
+  if (pendingBack) reopenOnPop = true;
+  else if (!sheetHist){ history.pushState({sheet:true}, '', location.hash || '#' + route); sheetHist = true; }
+}
+function closeSheet(){
+  hideSheet();
+  if (sheetHist){ sheetHist = false; pendingBack = true; history.back(); }
+}
+window.addEventListener('popstate', () => {
+  if (pendingBack){
+    pendingBack = false;
+    if (reopenOnPop){ reopenOnPop = false; history.pushState({sheet:true}, '', location.hash || '#' + route); sheetHist = true; }
+    return;
+  }
+  if (sheetHist){ sheetHist = false; hideSheet(); }
+});
 let toastTimer;
 function toast(msg){ const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), 2200); }
 const opts = (list, sel, empty) => (empty !== undefined ? `<option value="">${esc(empty)}</option>` : '') +
@@ -978,7 +1000,7 @@ document.addEventListener('visibilitychange', () => {
 function offerFile(file, title, text, onDone){
   const canShare = !!(navigator.canShare && navigator.canShare({files:[file]}));
   openSheet(`<h2>${title}</h2><p class="help">${text}</p>
-    ${canShare ? '<button class="btn primary block" id="fShare">Guardar en Archivos / Compartir</button>' : ''}
+    ${canShare ? `<button class="btn primary block" id="fShare">${IS_IOS ? 'Guardar en Archivos / Compartir' : 'Guardar / Compartir (Drive, correo…)'}</button>` : ''}
     <button class="btn block" id="fDown">Descargar</button>
     <button class="btn block" data-act="closeSheet">Cerrar</button>`);
   if (canShare) $('#fShare').onclick = async () => {
@@ -996,7 +1018,7 @@ function offerFile(file, title, text, onDone){
 function backupSheet(){
   const nPh = S.movements.filter(m => m.hasPhoto).length;
   openSheet(`<h2>Copia de seguridad</h2>
-    <p class="help">Se genera un archivo con <b>todos tus datos cifrados</b> con la contraseña que elijas. Guárdalo en iCloud Drive (app Archivos). Sin la contraseña no se puede abrir: apúntala en un sitio seguro.</p>
+    <p class="help">Se genera un archivo con <b>todos tus datos cifrados</b> con la contraseña que elijas. Guárdalo en ${IS_IOS ? 'iCloud Drive (app Archivos)' : 'Google Drive o en una carpeta del móvil'}. Sin la contraseña no se puede abrir: apúntala en un sitio seguro.</p>
     <label>Contraseña de la copia (mín. 8 caracteres)<input id="bp1" type="password" autocomplete="new-password"></label>
     <label>Repite la contraseña<input id="bp2" type="password" autocomplete="new-password"></label>
     ${nPh ? `<label class="check"><input type="checkbox" id="bPhotos" ${S.settings.backupPhotos !== false ? 'checked' : ''}><span>Incluir las fotos de los tickets (${nPh} fotos, unos ${Math.max(1, Math.round(nPh * 0.08))} MB)</span></label>` : ''}
@@ -1011,7 +1033,7 @@ function backupSheet(){
     if (withPh) for (const m of S.movements) if (m.hasPhoto){ const p = await kvGet('img:' + m.id); if (p) photos[m.id] = p; }
     const payload = await encryptText(JSON.stringify({v:2, state:S, photos}), a);
     const file = new File([JSON.stringify(payload)], `MisCuentas-copia-${today()}.json`, {type:'application/json'});
-    offerFile(file, 'Copia lista', 'Pulsa el botón y elige <b>Guardar en Archivos</b> → iCloud Drive.', async () => {
+    offerFile(file, 'Copia lista', IS_IOS ? 'Pulsa el botón y elige <b>Guardar en Archivos</b> → iCloud Drive.' : 'Pulsa el botón y elige <b>Drive</b> (o Descargar para guardarla en el móvil).', async () => {
       S.settings.lastBackup = new Date().toISOString(); await save(); render();
     });
   };
@@ -1051,7 +1073,7 @@ function maybeNagBackup(){
   if (S.settings.backupNag === today()) return;
   S.settings.backupNag = today(); save();
   openSheet(`<h2>💾 Copia de seguridad</h2>
-    <p class="help">${lb ? `Han pasado <b>${d} días</b> desde tu última copia.` : 'Aún no has hecho <b>ninguna copia</b>.'} Tus datos solo están en este iPhone: si se borra la app o cambias de móvil, sin una copia se pierden.</p>
+    <p class="help">${lb ? `Han pasado <b>${d} días</b> desde tu última copia.` : 'Aún no has hecho <b>ninguna copia</b>.'} Tus datos solo están en este ${DEVICE}: si se borra la app o cambias de móvil, sin una copia se pierden.</p>
     <div class="actions"><button class="btn" data-act="closeSheet">Más tarde</button><button class="btn primary" data-act="backup">Hacer copia ahora</button></div>`);
 }
 
@@ -1096,7 +1118,9 @@ function icsExport(){
   }
   lines.push('END:VCALENDAR');
   const file = new File([lines.join('\r\n')], 'MisCuentas-pagos-fijos.ics', {type:'text/calendar'});
-  offerFile(file, 'Calendario listo', `${rs.length} gastos fijos con aviso a las 9:00 del día anterior. Pulsa <b>Descargar</b> y después <b>Añadir todo</b> al calendario. Si cambias los fijos, vuelve a exportarlo (antes borra el calendario anterior para no duplicar).`);
+  offerFile(file, 'Calendario listo', IS_IOS
+    ? `${rs.length} gastos fijos con aviso a las 9:00 del día anterior. Pulsa <b>Descargar</b> y después <b>Añadir todo</b> al calendario. Si cambias los fijos, vuelve a exportarlo (antes borra el calendario anterior para no duplicar).`
+    : `${rs.length} gastos fijos con aviso a las 9:00 del día anterior.<br><br><b>Con Google Calendar</b> (la app del móvil no importa archivos): guarda el archivo en Drive o envíatelo por correo y, en un ordenador, entra en <b>calendar.google.com</b> → ⚙️ Configuración → <b>Importar y exportar</b> → elige el archivo → Importar. Los avisos llegarán al móvil.<br><br><b>Con el calendario de Samsung</b>: pulsa Descargar y abre el archivo; te ofrecerá añadir los eventos.<br><br>Si cambias los fijos, vuelve a exportarlo e impórtalo de nuevo.`);
 }
 function shortcutSheet(){
   const url = location.origin + location.pathname + '#agenda';
@@ -1210,6 +1234,7 @@ const ACTIONS = {
   moveBank:async d => { if (moveInList(banks().filter(b => bankAccounts(b.id).length), d.id, +d.dir)){ await save(); render(); } },
   moveAcc:async d => { const a = account(d.id); if (a && moveInList(bankAccounts(a.bankId), d.id, +d.dir)){ await save(); render(); } },
   uncat:() => uncatSheet(), catMonth:d => catMonthSheet(d.cat),
+  install:doInstall,
   pin:pinSheet, backup:backupSheet, restore:restoreSheet, csv:csvSheet, ics:icsExport, shortcut:shortcutSheet, archive:archiveSheet,
   closeSheet
 };
@@ -1218,6 +1243,27 @@ function onAction(e){
   const el = e.target.closest('[data-act]'); if (!el) return;
   e.stopPropagation();
   const fn = ACTIONS[el.dataset.act]; if (fn) fn(el.dataset);
+}
+
+/* ---------- Instalación (Android) y comprobación de versión ---------- */
+let installPrompt = null, newVersion = '';
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installPrompt = e; if (route === 'ajustes') render(); });
+async function doInstall(){
+  if (!installPrompt) return toast('Usa el menú ⋮ de Chrome → Instalar aplicación');
+  installPrompt.prompt();
+  try { await installPrompt.userChoice; } catch {}
+  installPrompt = null; render();
+}
+async function checkVersion(){
+  try {
+    const r = await fetch('app.js?v=' + Date.now(), {cache:'no-store'});
+    const m = (await r.text()).match(/APP_VERSION = '([\d.]+)'/);
+    if (m && m[1] !== APP_VERSION){
+      newVersion = m[1];
+      toast(`Hay una versión nueva (v${newVersion}): cierra y vuelve a abrir la app`);
+      if (route === 'ajustes') render();
+    }
+  } catch {}
 }
 
 /* ---------- Arranque ---------- */
@@ -1230,7 +1276,8 @@ async function init(){
     document.body.innerHTML = `<p style="padding:40px">No se pudo abrir el almacenamiento local: ${esc(e.message)}</p>`; return;
   }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', {updateViaCache:'none'}).then(reg => reg.update()).catch(() => {});
+  setTimeout(checkVersion, 3000);
 
   $('#view').addEventListener('click', onAction);
   $('#sheetCard').addEventListener('click', onAction);
